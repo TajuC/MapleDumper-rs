@@ -421,6 +421,7 @@ $("sig-pick-neg").addEventListener("click", sigPickNegatives);
 $("sig-gen").addEventListener("click", runSigGen);
 $("sig-stop").addEventListener("click", () => invoke("cancel_scan"));
 $("unpack-run").addEventListener("click", runUnpack);
+$("unpack-stop").addEventListener("click", () => invoke("cancel_scan"));
 $("unpack-pick-input").addEventListener("click", () => unpackPick("input"));
 $("unpack-pick-output").addEventListener("click", unpackPickOutput);
 $("unpack-pick-packed").addEventListener("click", () => unpackPick("packed"));

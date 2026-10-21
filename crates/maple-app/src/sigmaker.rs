@@ -11,7 +11,7 @@ use maple_core::{
     FileImage, FunctionInsight, ImageInput, ModuleSnapshot, NegativeEvidence, SigCandidate,
     SigOptions, SigReport, SigStage, TargetSpec, apply_negatives, generate_cross_with_progress,
     generate_with_progress, inspect_function, make_string_anchor, negative_corpus_hits,
-    try_signature_from_aob,
+    signature_line,
 };
 use tauri::Emitter;
 
@@ -806,14 +806,14 @@ fn run_generate_signature(
         };
         let result = match job {
             SigJob::Aob { sig } => {
-                let sig = sig.trim().to_string();
-                match try_signature_from_aob(&sig) {
-                    Err(e) => job_error(sig.clone(), format!("invalid signature: {e}")),
-                    Ok(_) => {
+                let line = sig.trim().to_string();
+                match signature_line(&line) {
+                    Err(e) => job_error(line, format!("invalid signature: {e}")),
+                    Ok((name, sig)) => {
                         let spec = TargetSpec::Aob(sig.clone());
                         let report = generate_with_progress(&inputs, &spec, &opts, &mut on_stage);
                         SigJobResultView {
-                            label: sig,
+                            label: name.map_or_else(|| sig.clone(), |n| format!("{n} = {sig}")),
                             report: Some(enrich_report(
                                 &report,
                                 &inputs,
@@ -848,11 +848,11 @@ fn run_generate_signature(
                 reference,
                 rva,
             } => {
-                let sig = sig.trim().to_string();
-                let aob_ok = try_signature_from_aob(&sig)
-                    .map(|_| ())
+                let parsed = signature_line(sig.trim())
+                    .map(|(_, aob)| aob)
                     .map_err(|e| format!("invalid signature: {e}"));
-                match aob_ok.and_then(|()| resolve(reference, rva)) {
+                let sig = parsed.clone().unwrap_or_else(|_| sig.trim().to_string());
+                match parsed.and_then(|_| resolve(reference, rva)) {
                     Ok((idx, rva_val, label)) => {
                         let cr = generate_cross_with_progress(
                             &inputs,

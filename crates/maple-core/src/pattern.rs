@@ -256,6 +256,29 @@ fn parse_signature_lenient(aob: &str, line: usize, issues: &mut Vec<ParseIssue>)
     Signature { bytes, mask }
 }
 
+/// Reduce one line to its signature, accepting either a bare AOB or a whole pattern-file line
+/// (`Name = AOB @directives ; note`), so a pattern file can be pasted where signatures are expected.
+/// Returns the pattern's name when the line carried one, and the AOB with directives removed.
+///
+/// # Errors
+/// Returns a message when the line holds neither a valid AOB nor a `name = AOB` pattern.
+pub fn signature_line(line: &str) -> Result<(Option<String>, String), String> {
+    let body = line.split([';', '#']).next().unwrap_or_default().trim();
+    let (bare, _) = split_directives(body);
+    if try_signature_from_aob(&bare).is_ok() {
+        return Ok((None, bare));
+    }
+    let (name, aob, _) = split_name_aob(line).ok_or_else(|| {
+        format!(
+            "'{}' is neither a signature nor a 'name = AOB' pattern line",
+            line.trim()
+        )
+    })?;
+    let (aob, _) = split_directives(&aob);
+    try_signature_from_aob(&aob)?;
+    Ok((Some(name), aob))
+}
+
 fn strip_quotes(s: &str) -> &str {
     let b = s.as_bytes();
     if b.len() >= 2 && b[0] == b'"' && b[b.len() - 1] == b'"' {
@@ -1070,6 +1093,28 @@ mod tests {
             parse_patterns_strict("Foo = AA BB CC DD @kind=off @at=2 @instr=1", Arch::X64).is_err()
         );
         assert!(parse_patterns_strict("Foo = AA BB CC DD @kind=off @at=x", Arch::X64).is_err());
+    }
+
+    #[test]
+    fn signature_lines_accept_bare_aobs_and_whole_pattern_lines() {
+        assert_eq!(
+            signature_line("48 8B 0D ?? ?? ?? ??").unwrap(),
+            (None, "48 8B 0D ?? ?? ?? ??".to_string())
+        );
+        assert_eq!(
+            signature_line("send_packet = 48 89 5C 24 ?? @kind=direct @at=0 ; expected 0x10")
+                .unwrap(),
+            (
+                Some("send_packet".to_string()),
+                "48 89 5C 24 ??".to_string()
+            )
+        );
+        assert_eq!(
+            signature_line("Foo: E8 ?? ?? ?? ??").unwrap(),
+            (Some("Foo".to_string()), "E8 ?? ?? ?? ??".to_string())
+        );
+        assert!(signature_line("character_fame = 89 83 ZZ").is_err());
+        assert!(signature_line("just words").is_err());
     }
 
     #[test]

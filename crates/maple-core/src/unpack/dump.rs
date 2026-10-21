@@ -4,6 +4,7 @@
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -49,6 +50,7 @@ pub fn locate_unlicense(explicit: Option<&Path>, near: Option<&Path>) -> Option<
 pub fn dump(
     packed: &Path,
     unlicense: Option<&Path>,
+    cancel: Option<&AtomicBool>,
     on: &mut dyn FnMut(Progress),
 ) -> io::Result<PathBuf> {
     let base = packed
@@ -103,11 +105,17 @@ pub fn dump(
     let timeout = dump_timeout();
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
+    let mut cancelled = false;
     loop {
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(line) => on(Progress::Line(&line)),
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    let _ = child.kill();
+                    cancelled = true;
+                    break;
+                }
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     timed_out = true;
@@ -120,6 +128,12 @@ pub fn dump(
     let detail = err_thread.join().unwrap_or_default();
     let status = child.wait()?;
 
+    if cancelled {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "unpack cancelled",
+        ));
+    }
     if timed_out {
         return Err(io::Error::other(format!(
             "unlicense timed out after {}s and was killed; set MAPLE_UNPACK_TIMEOUT_SECS to allow longer",

@@ -43,7 +43,7 @@ pub use live::{apply_string_anchors, scan_live};
 pub use memory::{MemorySource, Region};
 pub use output::Finding;
 pub use pattern::{Arch, Pattern, Signature, arch_mismatch};
-pub use pattern::{signature_from_aob, try_signature_from_aob};
+pub use pattern::{signature_from_aob, signature_line, try_signature_from_aob};
 pub use resolver::{Kind, ResolveDetail, ResolveFail, ResolveOp, resolve_op};
 pub use scanner::{CompiledPattern, find_all};
 pub use sigmaker::{
@@ -59,8 +59,8 @@ pub use snapshot::ModuleSnapshot;
 pub use stamp::{BuildStamp, arch_from_machine, parse_stamp, pe_machine};
 pub use unpack::{
     CleanOptions, CleanSummary, Cleaned, Progress, Stage, UnpackReport, VerifyReport, clean_bytes,
-    clean_to_path, component_dir, locate_native_dumper, locate_unlicense, run_native_dumper,
-    unpack_to_path, verify_bytes,
+    clean_to_path, component_dir, dump_evidence, locate_native_dumper, locate_unlicense,
+    run_native_dumper, unpack_to_path, verify_bytes,
 };
 
 #[cfg(windows)]

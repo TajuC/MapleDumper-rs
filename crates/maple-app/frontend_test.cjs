@@ -191,6 +191,15 @@ const driver = `
   applyTargetMode();
   globalThis.__procLabel = document.getElementById("target-label").textContent;
   globalThis.__procPickHidden = document.getElementById("w-target-pick").hidden;
+  sigSetMode("aob");
+  document.getElementById("sig-aob").value = ["# exported list", "#64BIT", "[globals]", "foo = 48 8B 0D ?? @kind=ptr ; note", "// aside", "48 8B 05"].join(String.fromCharCode(10));
+  globalThis.__patJobs = JSON.stringify(buildSigJobs());
+  unpackState.running = true;
+  unpackUpdateValidity();
+  globalThis.__stopWhileRunning = document.getElementById("unpack-stop").disabled;
+  unpackState.running = false;
+  unpackUpdateValidity();
+  globalThis.__stopWhenIdle = document.getElementById("unpack-stop").disabled;
 } catch (e) { globalThis.__renderError = String((e && e.stack) || e); }
 `;
 
@@ -345,6 +354,11 @@ check(sandbox.__fileModuleDisabled === true && sandbox.__fileWaitDisabled === tr
 check(sandbox.__filePickHidden === false && sandbox.__procPickHidden === true, "the client picker must show only in file mode");
 check(sandbox.__procLabel === "Target process", "leaving file mode must restore the process label");
 check(sandbox.__asmCallsInFileMode === 0, "the assembly search must not run against a file target");
+
+const patJobs = JSON.parse(sandbox.__patJobs || "[]");
+check(patJobs.length === 2, `a pasted pattern file must skip comment, header and section lines (got ${patJobs.length} jobs)`);
+check(patJobs[0] && patJobs[0].sig === "foo = 48 8B 0D ?? @kind=ptr ; note", "a pattern line must reach the backend whole");
+check(sandbox.__stopWhileRunning === false && sandbox.__stopWhenIdle === true, "the unpack Stop button must be live only while a run is in progress");
 
 if (fails.length) {
   console.error("FRONTEND RENDER TEST FAILED:");

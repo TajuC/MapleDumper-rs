@@ -15,8 +15,9 @@ pub(crate) fn cmd_unpack_native(a: &UnpackArgs) -> Result<ExitKind, CliError> {
         Progress::Stage(s) => eprintln!("[unpack] {}", stage_label(s)),
         Progress::Line(l) => eprintln!("    {l}"),
     };
-    let report = maple_core::run_native_dumper(&a.input, &a.out, a.native_bin.as_deref(), &mut on)
-        .map_err(unpack_err)?;
+    let report =
+        maple_core::run_native_dumper(&a.input, &a.out, a.native_bin.as_deref(), None, &mut on)
+            .map_err(unpack_err)?;
     if a.json {
         println!("{}", to_json_pretty(&report)?);
     } else {
@@ -106,7 +107,14 @@ pub(crate) fn cmd_unpack(a: UnpackArgs) -> Result<ExitKind, CliError> {
                 "[!] --packed is only used with --clean-only; the input is the packed original here"
             );
         }
-        unpack_to_path(&a.input, &a.out, &opts, a.unlicense.as_deref(), &mut on)
+        unpack_to_path(
+            &a.input,
+            &a.out,
+            &opts,
+            a.unlicense.as_deref(),
+            None,
+            &mut on,
+        )
     }
     .map_err(unpack_err)?;
 

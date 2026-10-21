@@ -182,11 +182,12 @@ function sigSetCross(mode) {
   sigUpdateValidity();
 }
 
+const SIG_SKIP_RE = /^(#|;|\/\/)|^\[[^\]]*\]$/;
 function sigLines(id) {
   return $(id)
     .value.split("\n")
     .map((s) => s.trim())
-    .filter(Boolean);
+    .filter((s) => s && !SIG_SKIP_RE.test(s));
 }
 
 const SIG_RVA_RE = /^(0x)?[0-9a-fA-F]+$/;

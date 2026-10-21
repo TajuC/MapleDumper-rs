@@ -15,6 +15,8 @@ use maple_core::{
 };
 use tauri::Emitter;
 
+use crate::state::AppState;
+
 fn stage_str(s: Stage) -> &'static str {
     match s {
         Stage::Locate => "locate",
@@ -48,6 +50,7 @@ fn emit_progress(app: &tauri::AppHandle, p: Progress) {
 #[allow(clippy::too_many_arguments)]
 pub async fn unpack_binary(
     app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
     input: String,
     output: String,
     clean_only: bool,
@@ -65,29 +68,26 @@ pub async fn unpack_binary(
         return Err("no output path chosen".to_string());
     }
 
-    if native {
-        let app = app.clone();
-        return tauri::async_runtime::spawn_blocking(move || {
-            let mut on = |p: Progress| emit_progress(&app, p);
-            run_native_dumper(
-                Path::new(&input),
-                Path::new(&output),
-                native_bin.as_deref().map(Path::new),
-                &mut on,
-            )
-            .map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    }
-
     if let Some(p) = &packed
         && !Path::new(p).is_file()
     {
         return Err(format!("packed reference not found: {p}"));
     }
 
-    tauri::async_runtime::spawn_blocking(move || {
+    let (id, token) = state.jobs.start();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let cancel = Some(token.flag());
+        if native {
+            let mut on = |p: Progress| emit_progress(&app, p);
+            return run_native_dumper(
+                Path::new(&input),
+                Path::new(&output),
+                native_bin.as_deref().map(Path::new),
+                cancel,
+                &mut on,
+            )
+            .map_err(|e| e.to_string());
+        }
         let opts = CleanOptions {
             unbind_iat,
             zero_timestamp,
@@ -107,13 +107,15 @@ pub async fn unpack_binary(
                 Path::new(&output),
                 &opts,
                 unlicense.as_deref().map(Path::new),
+                cancel,
                 &mut on,
             )
         };
         result.map_err(|e| e.to_string())
     })
-    .await
-    .map_err(|e| e.to_string())?
+    .await;
+    state.jobs.finish(id);
+    result.map_err(|e| e.to_string())?
 }
 
 const RELEASE_URL: &str = "https://github.com/TajuC/MapleDumper-rs/releases/latest";

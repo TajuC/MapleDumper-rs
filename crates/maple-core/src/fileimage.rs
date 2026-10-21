@@ -401,6 +401,11 @@ impl FileImage {
                 reasons.push(format!("high entropy {entropy:.2} in {name}"));
             }
         }
+        // A dump keeps the packer's sections, names and entropy included, but its code is the
+        // unpacked code the client runs, so the signals above say nothing about signature quality.
+        if crate::unpack::dump_evidence(&self.data).is_some() {
+            reasons.clear();
+        }
         PackReport {
             likely_packed: !reasons.is_empty(),
             reasons,

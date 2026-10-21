@@ -118,6 +118,8 @@ async function unpackPickOutput() {
 function unpackUpdateValidity() {
   const btn = $("unpack-run");
   if (btn) btn.disabled = unpackState.running || !unpackState.input || !unpackState.output;
+  const stop = $("unpack-stop");
+  if (stop) stop.disabled = !unpackState.running;
 }
 
 function unpackSync() {

@@ -78,9 +78,14 @@ pub(crate) fn cmd_mksig(m: MksigArgs) -> Result<ExitKind, CliError> {
     if has_sig == has_ref {
         return Err("provide exactly one of --sig OR (--ref + --rva)".into());
     }
-    if let Some(aob) = &m.sig {
-        maple_core::try_signature_from_aob(aob).map_err(|e| format!("invalid --sig: {e}"))?;
-    }
+    let sig = match &m.sig {
+        Some(line) => Some(
+            maple_core::signature_line(line)
+                .map(|(_, aob)| aob)
+                .map_err(|e| format!("invalid --sig: {e}"))?,
+        ),
+        None => None,
+    };
 
     let images: Vec<FileImage> = clients
         .iter()
@@ -117,8 +122,8 @@ pub(crate) fn cmd_mksig(m: MksigArgs) -> Result<ExitKind, CliError> {
         });
     }
 
-    let spec = if let Some(aob) = &m.sig {
-        TargetSpec::Aob(aob.clone())
+    let spec = if let Some(aob) = sig {
+        TargetSpec::Aob(aob)
     } else {
         let rva = parse_hex_opt(&m.rva)?.ok_or("--rva <hex> is required with --ref")? as u64;
         let ref_path = m.ref_path.as_ref().ok_or("--ref <exe> is required")?;
