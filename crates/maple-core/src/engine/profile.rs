@@ -89,10 +89,7 @@ fn resolve_pass<S: MemorySource>(
         // Section validation is a correctness check, not a timing one; profiling passes no
         // executable regions so the resolve cost it measures matches the real scan path.
         let (_, outcome) = resolve(
-            pat.spec,
-            pat.expected_section,
-            pat.instruction_offset,
-            pat.operand_index,
+            pat,
             source,
             module_base,
             module_size,

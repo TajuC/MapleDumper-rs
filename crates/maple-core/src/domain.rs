@@ -188,16 +188,19 @@ pub enum ExpectedHits {
     Any,
     Unique,
     AtLeast(usize),
+    Agree,
 }
 
 impl ExpectedHits {
-    /// Parse an expected-hits keyword: `any`, `unique`, or a count (`>=N`, `atleast:N`, or `N`).
+    /// Parse an expected-hits keyword: `any`, `unique`, `agree`, or a count (`>=N`, `atleast:N`, or
+    /// `N`). `agree` accepts any number of matches as long as they all resolve to one value.
     #[must_use]
     pub fn from_keyword(s: &str) -> Option<ExpectedHits> {
         let s = s.trim().to_ascii_lowercase();
         match s.as_str() {
             "any" => Some(ExpectedHits::Any),
             "unique" | "1" => Some(ExpectedHits::Unique),
+            "agree" | "consistent" => Some(ExpectedHits::Agree),
             other => {
                 let n = other
                     .strip_prefix(">=")
@@ -215,6 +218,7 @@ impl ExpectedHits {
             ExpectedHits::Any => true,
             ExpectedHits::Unique => count == 1,
             ExpectedHits::AtLeast(n) => count >= n,
+            ExpectedHits::Agree => count >= 1,
         }
     }
 }
@@ -229,6 +233,7 @@ pub struct ResolvePlan {
     pub operand_index: Option<usize>,
     pub expected_section: Option<SectionKind>,
     pub expected_hits: ExpectedHits,
+    pub anchor: Option<ByteAnchor>,
 }
 
 impl ResolvePlan {
@@ -241,8 +246,19 @@ impl ResolvePlan {
             operand_index: None,
             expected_section: None,
             expected_hits: ExpectedHits::Any,
+            anchor: None,
         }
     }
+}
+
+/// Where to resolve from by byte position rather than by instruction count (`@at` / `@callee`).
+/// Counting instructions breaks when a signature starts mid-instruction; a byte offset does not.
+/// With `callee` set, the near `call`/`jmp` at `offset` is followed and the resolver reads the
+/// instruction `callee` bytes into its target instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ByteAnchor {
+    pub offset: usize,
+    pub callee: Option<usize>,
 }
 
 /// A target located by the read-only strings a function references rather than by its bytes, so it

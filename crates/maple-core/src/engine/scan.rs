@@ -1,5 +1,5 @@
 use crate::domain::{
-    ExpectedHits, FailureReason, FindingStatus, ResolveTrace, SectionKind, checked_rva,
+    ByteAnchor, ExpectedHits, FailureReason, FindingStatus, ResolveTrace, SectionKind, checked_rva,
 };
 use crate::memory::{MemorySource, Region};
 use crate::output::Finding;
@@ -169,11 +169,20 @@ fn fail_reason(f: ResolveFail) -> FailureReason {
 }
 
 // Turn a match count into a status and an optional advisory, honoring the pattern's `@hits`
-// expectation. A single satisfying match is the only exportable outcome; everything else is shown
-// for inspection but never written as an offset. `unique` warns when the match is not unique;
-// `>=N` warns when fewer than N matched; `any` (the default) is silent about multiplicity.
-fn hits_status(expected: ExpectedHits, count: usize) -> (FindingStatus, Option<String>) {
-    let status = if count == 1 && expected.satisfied_by(count) {
+// expectation. A single satisfying match is the only exportable outcome, except under `agree`, where
+// several matches count as one answer when every one of them resolved to the same value. Everything
+// else is shown for inspection but never written as an offset. `unique` warns when the match is not
+// unique; `>=N` warns when fewer than N matched; `agree` warns when the matches disagree or some
+// failed to resolve; `any` (the default) is silent about multiplicity.
+fn hits_status(
+    expected: ExpectedHits,
+    count: usize,
+    values: &[u64],
+) -> (FindingStatus, Option<String>) {
+    let agreed = expected == ExpectedHits::Agree
+        && values.len() == count
+        && values.windows(2).all(|w| w[0] == w[1]);
+    let status = if (count == 1 && expected.satisfied_by(count)) || agreed {
         FindingStatus::FoundUnique
     } else {
         FindingStatus::FoundAmbiguous { candidates: count }
@@ -185,6 +194,16 @@ fn hits_status(expected: ExpectedHits, count: usize) -> (FindingStatus, Option<S
         ExpectedHits::AtLeast(n) if count < n => {
             Some(format!("expected at least {n} matches but found {count}"))
         }
+        ExpectedHits::Agree if !agreed => {
+            let mut distinct = values.to_vec();
+            distinct.sort_unstable();
+            distinct.dedup();
+            Some(format!(
+                "expected one value from every match but {count} matches gave {} distinct values, {} unresolved",
+                distinct.len(),
+                count - values.len()
+            ))
+        }
         _ => None,
     };
     (status, warning)
@@ -192,10 +211,7 @@ fn hits_status(expected: ExpectedHits, count: usize) -> (FindingStatus, Option<S
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resolve<S: MemorySource>(
-    spec: ResolverSpec,
-    expected_section: Option<SectionKind>,
-    instruction_offset: usize,
-    operand_index: Option<usize>,
+    pat: &CompiledPat,
     source: &S,
     module_base: usize,
     module_size: usize,
@@ -207,8 +223,23 @@ pub(super) fn resolve<S: MemorySource>(
     // Lower the coarse kind plus the schema's explicit refinements onto a granular, decode-driven op,
     // then execute it. The op honors `@instr` / `@operand`; the legacy suffix patterns lower to the
     // same behavior they always had.
-    let op = ResolveOp::from_spec(spec, instruction_offset, operand_index);
-    let detail = match resolver::resolve_op(&op, bytes, addr, arch, source) {
+    let expected_section = pat.expected_section;
+    let resolved = match pat.anchor {
+        Some(anchor) => resolver::resolve_anchored(
+            pat.spec,
+            pat.operand_index,
+            anchor,
+            bytes,
+            addr,
+            arch,
+            source,
+        ),
+        None => {
+            let op = ResolveOp::from_spec(pat.spec, pat.instruction_offset, pat.operand_index);
+            resolver::resolve_op(&op, bytes, addr, arch, source)
+        }
+    };
+    let detail = match resolved {
         Ok(detail) => detail,
         Err(f) => return (None, Err(fail_reason(f))),
     };
@@ -413,10 +444,7 @@ where
                         let addr = base + off;
                         let pat = &compiled[idx];
                         let (detail, outcome) = resolve(
-                            pat.spec,
-                            pat.expected_section,
-                            pat.instruction_offset,
-                            pat.operand_index,
+                            pat,
                             source,
                             module_base,
                             module_size,
@@ -444,10 +472,7 @@ where
                             }
                             let addr = base + off;
                             let (detail, outcome) = resolve(
-                                pat.spec,
-                                pat.expected_section,
-                                pat.instruction_offset,
-                                pat.operand_index,
+                                pat,
                                 source,
                                 module_base,
                                 module_size,
@@ -535,7 +560,11 @@ where
                 .resolve
                 .as_ref()
                 .map_or(ExpectedHits::Any, |plan| plan.expected_hits);
-            let (status, hits_warning) = hits_status(expected_hits, match_count);
+            let candidates: Vec<u64> = group
+                .iter()
+                .filter_map(|h| h.outcome.as_ref().ok().map(|r| r.value))
+                .collect();
+            let (status, hits_warning) = hits_status(expected_hits, match_count, &candidates);
             if let Some(w) = hits_warning {
                 warnings.push(format!("{}: {w}", pattern.name));
             }
@@ -550,10 +579,6 @@ where
                     is_offset,
                 });
             }
-            let candidates: Vec<u64> = group
-                .iter()
-                .filter_map(|h| h.outcome.as_ref().ok().map(|r| r.value))
-                .collect();
             let confidence = confidence_of(&status, &candidates);
             let trace_detail = build_trace(
                 base,
@@ -655,6 +680,7 @@ pub(super) struct CompiledPat {
     pub(super) expected_section: Option<SectionKind>,
     pub(super) instruction_offset: usize,
     pub(super) operand_index: Option<usize>,
+    pub(super) anchor: Option<ByteAnchor>,
     pub(super) cp: Option<CompiledPattern>,
 }
 
@@ -679,6 +705,7 @@ pub(super) fn compile_patterns(patterns: &[Pattern]) -> Vec<CompiledPat> {
                 expected_section,
                 instruction_offset,
                 operand_index,
+                anchor: p.resolve.as_ref().and_then(|plan| plan.anchor),
                 cp: CompiledPattern::new(&p.signature),
             }
         })
@@ -1107,5 +1134,94 @@ mod tests {
         );
         let trace = result.rows[0].trace_detail.as_ref().unwrap();
         assert_eq!(trace.failure.as_deref(), Some("out of expected section"));
+    }
+
+    fn anchored_image() -> BufferSource {
+        let mut data = vec![0u8; 0x100];
+        data[0x00..0x05].copy_from_slice(&[0xE8, 0x3B, 0x00, 0x00, 0x00]);
+        data[0x05..0x0C].copy_from_slice(&[0x48, 0x8B, 0x81, 0x78, 0x56, 0x00, 0x00]);
+        data[0x44..0x4B].copy_from_slice(&[0x48, 0x8D, 0x0D, 0x35, 0x00, 0x00, 0x00]);
+        data[0x4B..0x50].copy_from_slice(&[0xB8, 0x44, 0x33, 0x22, 0x11]);
+        BufferSource::new(0x1000, data)
+    }
+
+    #[test]
+    fn byte_anchors_resolve_the_instruction_at_that_offset_or_inside_the_callee() {
+        let source = anchored_image();
+        let regions = [Region {
+            base: 0x1000,
+            size: 0x100,
+        }];
+        let sig = "E8 ?? ?? ?? ?? 48 8B 81";
+        let text = [
+            format!("Site = {sig} @kind=direct @at=5"),
+            format!("Field = {sig} @kind=off @at=5"),
+            format!("Entry = {sig} @kind=direct @callee=4"),
+            format!("Global = {sig} @kind=ptr @callee=4"),
+            format!("Constant = {sig} @kind=imm @callee=0xB"),
+            format!("NoImmediate = {sig} @kind=imm @at=5"),
+        ]
+        .join(
+            "
+",
+        );
+        let patterns = parse_patterns(&text, Arch::X64);
+        let result = scan(&source, 0x1000, 0x100, &regions, &patterns, Arch::X64);
+        let value = |name: &str| {
+            result
+                .findings
+                .iter()
+                .find(|f| f.name == name)
+                .map(|f| f.value)
+        };
+        assert_eq!(value("Site"), Some(0x05));
+        assert_eq!(value("Field"), Some(0x5678));
+        assert_eq!(value("Entry"), Some(0x44));
+        assert_eq!(value("Global"), Some(0x80));
+        assert_eq!(value("Constant"), Some(0x1122_3344));
+        assert_eq!(value("NoImmediate"), None);
+        assert_eq!(result.matched_unresolved, vec!["NoImmediate".to_string()]);
+    }
+
+    #[test]
+    fn agree_accepts_repeated_matches_only_while_they_resolve_to_one_value() {
+        let site = [0x48, 0x8B, 0x81, 0x78, 0x56, 0x00, 0x00];
+        let mut data = vec![0u8; 0x40];
+        data[0x08..0x0F].copy_from_slice(&site);
+        data[0x20..0x27].copy_from_slice(&site);
+        let regions = [Region {
+            base: 0x1000,
+            size: 0x40,
+        }];
+        let patterns = parse_patterns("F = 48 8B 81 ?? ?? ?? ?? @kind=off @hits=agree", Arch::X64);
+
+        let agreed = scan(
+            &BufferSource::new(0x1000, data.clone()),
+            0x1000,
+            0x40,
+            &regions,
+            &patterns,
+            Arch::X64,
+        );
+        assert_eq!(agreed.rows[0].status, FindingStatus::FoundUnique);
+        assert_eq!(agreed.rows[0].matches, 2);
+        assert_eq!(agreed.findings[0].value, 0x5678);
+        assert!(agreed.warnings.is_empty());
+
+        data[0x23] = 0x79;
+        let split = scan(
+            &BufferSource::new(0x1000, data),
+            0x1000,
+            0x40,
+            &regions,
+            &patterns,
+            Arch::X64,
+        );
+        assert_eq!(
+            split.rows[0].status,
+            FindingStatus::FoundAmbiguous { candidates: 2 }
+        );
+        assert!(split.findings.is_empty());
+        assert!(split.warnings[0].contains("2 distinct values"));
     }
 }

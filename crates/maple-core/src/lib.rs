@@ -31,8 +31,8 @@ pub mod process;
 pub use asmscan::{AsmHit, AsmPattern, AsmScanResult, assembly_scan, parse_asm_patterns};
 pub use diff::{DiffReport, Moved, diff, parse_dump};
 pub use domain::{
-    ExpectedHits, FailureReason, FindingStatus, ResolvePlan, ResolveTrace, ResolverSpec,
-    SectionKind, checked_rva,
+    ByteAnchor, ExpectedHits, FailureReason, FindingStatus, ResolvePlan, ResolveTrace,
+    ResolverSpec, SectionKind, checked_rva,
 };
 pub use engine::{
     PatternRow, ProfileReport, ReadGap, ScanResult, profile, read_gap_warning, scan, scan_in,
