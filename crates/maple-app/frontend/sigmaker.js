@@ -154,7 +154,7 @@ function sigSetRefSrc(src) {
   $("sig-live-proc").hidden = !live;
   $("sig-live-mod").hidden = !live;
   const proc = $("sig-live-proc");
-  if (live && !proc.value.trim()) proc.value = $("w-target").value.trim();
+  if (live && !proc.value.trim()) proc.value = (state.byFile ? state.procTarget : $("w-target").value).trim();
   const relabel = (id, attr, key) => {
     const el = $(id);
     el.setAttribute(attr, key);

@@ -397,6 +397,33 @@ fn cli_parses_scan_with_attach() {
 }
 
 #[test]
+fn cli_scans_a_file_instead_of_a_process_but_never_both() {
+    let cli = Cli::try_parse_from(["mapledumper", "scan", "--file", "client.exe"]).unwrap();
+    match cli.command {
+        Command::Scan(a) => {
+            assert_eq!(a.file.as_deref(), Some(std::path::Path::new("client.exe")));
+            assert!(a.attach.process.is_none());
+        }
+        _ => panic!("expected scan"),
+    }
+    for attach in [
+        ["--process", "x.exe"],
+        ["--pid", "4"],
+        ["--module", "m.dll"],
+    ] {
+        let r = Cli::try_parse_from([
+            "mapledumper",
+            "scan",
+            "--file",
+            "client.exe",
+            attach[0],
+            attach[1],
+        ]);
+        assert!(r.is_err(), "--file must conflict with {}", attach[0]);
+    }
+}
+
+#[test]
 fn cli_rejects_process_and_class_together() {
     let r = Cli::try_parse_from(["mapledumper", "scan", "--process", "x.exe", "--class", "W"]);
     assert!(r.is_err());

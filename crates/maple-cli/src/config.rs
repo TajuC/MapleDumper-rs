@@ -44,7 +44,7 @@ pub(crate) fn parse_hex_opt(field: &Option<String>) -> Result<Option<usize>, Str
     }
 }
 
-fn parse_arch(s: &str) -> Result<Arch, String> {
+pub(crate) fn parse_arch(s: &str) -> Result<Arch, String> {
     Arch::parse(s)
 }
 

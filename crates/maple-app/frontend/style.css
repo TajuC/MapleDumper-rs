@@ -579,6 +579,13 @@ body {
 .input-wrap input[readonly] {
   color: var(--t2);
 }
+.input-wrap input:disabled {
+  color: var(--t3);
+  cursor: not-allowed;
+}
+.input-wrap [hidden] {
+  display: none;
+}
 .input-ico {
   display: grid;
   place-items: center;
@@ -687,6 +694,13 @@ button.btn-ico:hover {
 }
 .toggle:hover {
   background: var(--surface-2);
+}
+.toggle:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.toggle:disabled:hover {
+  background: var(--surface);
 }
 .toggle .check {
   display: grid;

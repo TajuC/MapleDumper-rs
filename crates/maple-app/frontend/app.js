@@ -59,6 +59,9 @@ const state = {
   arch: "x64",
   wait: true,
   byClass: false,
+  byFile: false,
+  procTarget: "",
+  fileTarget: "",
   codeOnly: true,
   rows: [],
   report: null,
@@ -259,11 +262,40 @@ $("t-wait").addEventListener("click", () => {
   state.wait = !state.wait;
   $("t-wait").classList.toggle("active", state.wait);
 });
+function applyTargetMode() {
+  const file = state.byFile;
+  $("target-label").textContent = file ? t("ws.clientFile") : state.byClass ? t("ws.windowClass") : t("ws.targetProcess");
+  $("w-target").placeholder = file ? t("ws.clientFilePh") : state.byClass ? t("ws.windowClassPh") : "MapleStory.exe";
+  $("w-target-pick").hidden = !file;
+  $("w-target-ico").hidden = file;
+  $("w-module").disabled = file;
+  $("t-wait").disabled = file;
+  $("t-class").disabled = file;
+}
+
 $("t-class").addEventListener("click", () => {
   state.byClass = !state.byClass;
   $("t-class").classList.toggle("active", state.byClass);
-  $("target-label").textContent = state.byClass ? t("ws.windowClass") : t("ws.targetProcess");
-  $("w-target").placeholder = state.byClass ? t("ws.windowClassPh") : "MapleStory.exe";
+  applyTargetMode();
+});
+$("t-file").addEventListener("click", () => {
+  const input = $("w-target");
+  if (state.byFile) {
+    state.fileTarget = input.value;
+    input.value = state.procTarget;
+  } else {
+    state.procTarget = input.value;
+    input.value = state.fileTarget;
+    state.byClass = false;
+    $("t-class").classList.remove("active");
+  }
+  state.byFile = !state.byFile;
+  $("t-file").classList.toggle("active", state.byFile);
+  applyTargetMode();
+});
+$("w-target-pick").addEventListener("click", async () => {
+  const picked = await invoke("pick_open_files");
+  if (Array.isArray(picked) && picked.length) $("w-target").value = picked[0];
 });
 $("t-code").addEventListener("click", () => {
   state.codeOnly = !state.codeOnly;
@@ -302,26 +334,28 @@ function fmtMs(ms) {
 }
 
 async function runScan() {
+  const waits = state.wait && !state.byFile;
   const req = {
-    locator: state.byClass ? "class" : "name",
+    locator: state.byFile ? "file" : state.byClass ? "class" : "name",
     target: $("w-target").value.trim(),
     module: $("w-module").value.trim(),
     arch: state.arch,
-    wait: state.wait,
+    wait: waits,
     timeout_secs: $("w-timeout").value ? Number($("w-timeout").value) : null,
     code_only: state.codeOnly,
     patterns: state.patternText,
   };
   if (!req.target) {
-    toast(t("toast.enterTarget"), true);
+    toast(t(state.byFile ? "toast.enterFile" : "toast.enterTarget"), true);
     return;
   }
 
   $("w-scan").disabled = true;
   $("w-stop").disabled = false;
-  setConn(state.wait ? "waiting" : "scanning", state.wait ? "wait" : "run");
+  setConn(waits ? "waiting" : "scanning", waits ? "wait" : "run");
   setRing("run");
-  setFoot(state.wait ? "foot.waiting" : "foot.scanning", state.wait ? "foot.waitingSub" : "foot.scanningSub");
+  const scanningSub = state.byFile ? "foot.scanningFileSub" : "foot.scanningSub";
+  setFoot(waits ? "foot.waiting" : "foot.scanning", waits ? "foot.waitingSub" : scanningSub);
 
   try {
     const report = await invoke("attach_and_scan", { req });
@@ -627,8 +661,7 @@ $("hist-tab-content").addEventListener("click", (e) => {
 function relocalize() {
   $("mask-toggle").title = t(masked ? "mask.on" : "mask.off");
   $("t-arch-label").textContent = state.arch === "x64" ? t("ws.arch64") : t("ws.arch32");
-  $("target-label").textContent = state.byClass ? t("ws.windowClass") : t("ws.targetProcess");
-  $("w-target").placeholder = state.byClass ? t("ws.windowClassPh") : "MapleStory.exe";
+  applyTargetMode();
   $("engine-badge").textContent = state.engineVer ? `${t("engine.label")} ${state.engineVer}` : t("engine.offline");
   const av = $("about-version");
   if (av) av.textContent = state.engineVer || "";
