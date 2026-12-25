@@ -1,11 +1,11 @@
 use crate::memory::{MemorySource, Region};
 use crate::pattern::{Arch, Pattern};
 use crate::resolver::ResolverSpec;
-use crate::scanner;
+use crate::scanner::ScannerIndex;
 use std::hint::black_box;
 use std::time::Instant;
 
-use super::scan::{CompiledPat, SCAN_CHUNK, compile_patterns, read_range, resolve, scan_chunked};
+use super::scan::{CompiledPat, SCAN_CHUNK, compile_patterns, resolve, scan_chunked};
 
 #[derive(Clone, Copy)]
 struct Probe {
@@ -37,11 +37,9 @@ fn read_sweep<S: MemorySource + Sync>(
             std::thread::scope(|scope| {
                 for w in 0..readers {
                     scope.spawn(move || {
-                        let mut i = w;
-                        while i < blocks.len() {
-                            let (base, len) = blocks[i];
-                            black_box(read_range(source, base, len));
-                            i += readers;
+                        let mut buf = vec![0u8; block];
+                        for &(base, len) in blocks.iter().skip(w).step_by(readers) {
+                            black_box(source.read_into(base, &mut buf[..len]).unwrap_or(0));
                         }
                     });
                 }
@@ -52,18 +50,18 @@ fn read_sweep<S: MemorySource + Sync>(
 }
 
 fn scan_serial(bufs: &[(usize, Vec<u8>)], compiled: &[CompiledPat]) -> (u128, Vec<Probe>) {
+    let index = ScannerIndex::build(
+        compiled
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.cp.as_ref().map(|cp| (i, cp))),
+    );
     let mut found = Vec::new();
     let t = Instant::now();
     for (buf, (_, data)) in bufs.iter().enumerate() {
-        for (pat, c) in compiled.iter().enumerate() {
-            let Some(cp) = c.cp.as_ref() else { continue };
-            if data.len() < cp.len() {
-                continue;
-            }
-            for off in scanner::find_all(data, cp) {
-                found.push(Probe { buf, off, pat });
-            }
-        }
+        index.scan(data, data.len(), |pat, off| {
+            found.push(Probe { buf, off, pat });
+        });
     }
     (t.elapsed().as_millis(), found)
 }
@@ -168,7 +166,12 @@ where
 
     let bufs: Vec<(usize, Vec<u8>)> = regions
         .iter()
-        .map(|r| (r.base, read_range(source, r.base, r.size)))
+        .map(|r| {
+            let mut copy = vec![0u8; r.size];
+            let read = source.read_into(r.base, &mut copy).unwrap_or(0);
+            copy.truncate(read);
+            (r.base, copy)
+        })
         .collect();
 
     let (scan_serial_ms, found) = scan_serial(&bufs, &compiled);

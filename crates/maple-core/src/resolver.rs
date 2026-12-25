@@ -1,7 +1,7 @@
 use crate::domain::ByteAnchor;
 use crate::memory::MemorySource;
 use crate::pattern::Arch;
-use iced_x86::{Decoder, DecoderOptions, Instruction, OpKind, Register};
+use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -373,25 +373,30 @@ pub enum ResolveFail {
 
 /// Everything a resolution observed: the value it produced and the instruction-level facts behind it,
 /// for diagnostics and validation. `target` is set for address-producing ops; `value` for
-/// offset/immediate ops.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// offset/immediate ops. A loose pattern resolves every one of its matches but only one of them is ever
+/// shown, so these stay plain values; the `_name` methods spell them out for a trace.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ResolveDetail {
     pub instruction_offset: usize,
-    pub mnemonic: Option<String>,
+    pub mnemonic: Option<Mnemonic>,
     pub operand_index: Option<usize>,
-    pub operand_kind: Option<String>,
+    pub operand_kind: Option<OpKind>,
     pub raw: Option<i64>,
     pub target: Option<usize>,
     pub value: Option<u64>,
     pub is_address: bool,
 }
 
-fn mnemonic_str(instr: &Instruction) -> String {
-    format!("{:?}", instr.mnemonic()).to_lowercase()
-}
+impl ResolveDetail {
+    #[must_use]
+    pub fn mnemonic_name(&self) -> Option<String> {
+        self.mnemonic.map(|m| format!("{m:?}").to_lowercase())
+    }
 
-fn op_kind_str(kind: OpKind) -> String {
-    format!("{kind:?}").to_lowercase()
+    #[must_use]
+    pub fn operand_kind_name(&self) -> Option<String> {
+        self.operand_kind.map(|k| format!("{k:?}").to_lowercase())
+    }
 }
 
 // Decode the `n`-th valid instruction from the match (0-based), skipping bytes that fail to decode
@@ -486,9 +491,9 @@ fn first_target_detail(data: &[u8], ip: usize, arch: Arch) -> Result<ResolveDeta
         if let Some((target, op, kind, raw)) = mem_or_branch_target(&instr, arch) {
             return Ok(ResolveDetail {
                 instruction_offset: idx,
-                mnemonic: Some(mnemonic_str(&instr)),
+                mnemonic: Some(instr.mnemonic()),
                 operand_index: Some(op),
-                operand_kind: Some(op_kind_str(kind)),
+                operand_kind: Some(kind),
                 raw: Some(raw),
                 target: Some(target),
                 value: None,
@@ -606,9 +611,9 @@ fn pointer_detail(
         mem_or_branch_target(instr, arch).ok_or(ResolveFail::WrongOperand)?;
     Ok(ResolveDetail {
         instruction_offset: n,
-        mnemonic: Some(mnemonic_str(instr)),
+        mnemonic: Some(instr.mnemonic()),
         operand_index: Some(operand_index.unwrap_or(op)),
-        operand_kind: Some(op_kind_str(kind)),
+        operand_kind: Some(kind),
         raw: Some(raw),
         target: Some(target),
         value: None,
@@ -632,9 +637,9 @@ fn immediate_detail(
     let imm = instr.immediate(oi as u32);
     Ok(ResolveDetail {
         instruction_offset: n,
-        mnemonic: Some(mnemonic_str(instr)),
+        mnemonic: Some(instr.mnemonic()),
         operand_index: Some(oi),
-        operand_kind: Some(op_kind_str(instr.op_kind(oi as u32))),
+        operand_kind: Some(instr.op_kind(oi as u32)),
         raw: Some(imm as i64),
         target: None,
         value: Some(imm),
@@ -658,9 +663,9 @@ fn displacement_detail(
     let disp = instr.memory_displacement64();
     Ok(ResolveDetail {
         instruction_offset: n,
-        mnemonic: Some(mnemonic_str(instr)),
+        mnemonic: Some(instr.mnemonic()),
         operand_index: Some(oi),
-        operand_kind: Some("memory".to_string()),
+        operand_kind: Some(OpKind::Memory),
         raw: Some(disp as i64),
         target: None,
         value: Some(disp),
@@ -776,9 +781,9 @@ fn branch_detail(
     let target = instr.near_branch_target() as usize;
     Ok(ResolveDetail {
         instruction_offset: n,
-        mnemonic: Some(mnemonic_str(&instr)),
+        mnemonic: Some(instr.mnemonic()),
         operand_index: Some(0),
-        operand_kind: Some(op_kind_str(instr.op0_kind())),
+        operand_kind: Some(instr.op0_kind()),
         raw: Some(target as i64),
         target: Some(target),
         value: None,
@@ -810,9 +815,9 @@ fn nested_call_detail<S: MemorySource>(
     let target = first_direct_call(&buf[..read], first, arch).unwrap_or(first);
     Ok(ResolveDetail {
         instruction_offset: n,
-        mnemonic: Some(mnemonic_str(&instr)),
+        mnemonic: Some(instr.mnemonic()),
         operand_index: Some(0),
-        operand_kind: Some(op_kind_str(instr.op0_kind())),
+        operand_kind: Some(instr.op0_kind()),
         raw: Some(first as i64),
         target: Some(target),
         value: None,
@@ -1009,7 +1014,7 @@ mod tests {
         .unwrap();
         assert_eq!(d.target, Some(0x1105));
         assert!(d.is_address);
-        assert_eq!(d.mnemonic.as_deref(), Some("call"));
+        assert_eq!(d.mnemonic_name().as_deref(), Some("call"));
     }
 
     #[test]
@@ -1053,7 +1058,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d.target, Some(0x1000 + 7 + 0x1234_5678));
-        assert_eq!(d.operand_kind.as_deref(), Some("memory"));
+        assert_eq!(d.operand_kind_name().as_deref(), Some("memory"));
     }
 
     #[test]

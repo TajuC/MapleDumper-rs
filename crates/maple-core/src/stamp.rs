@@ -1,4 +1,6 @@
-use crate::memory::{MemorySource, Region};
+use crate::blocks::{self, BLOCK, Block, Pool};
+use crate::fnv::{self, ChunkHasher};
+use crate::memory::{self, MemorySource, Region};
 use crate::pattern::Arch;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -9,35 +11,59 @@ pub struct BuildStamp {
     pub version: Option<String>,
 }
 
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+/// The FNV-1a hash and length of a module's code, region after region in address order. Each counts up to
+/// its first unreadable byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Fingerprint {
+    pub(crate) hash: u64,
+    pub(crate) bytes: u64,
+}
 
-fn fingerprint<S: MemorySource>(source: &S, regions: &[Region]) -> (u64, u64) {
-    let mut sorted = regions.to_vec();
-    sorted.sort_by_key(|r| r.base);
-
-    let mut hash = FNV_OFFSET;
-    let mut total = 0u64;
-    let mut buf = vec![0u8; 1 << 20];
-    for region in &sorted {
-        let mut off = 0;
-        while off < region.size {
-            let want = buf.len().min(region.size - off);
-            let read = source
-                .read_into(region.base + off, &mut buf[..want])
-                .unwrap_or(0);
-            if read == 0 {
-                break;
-            }
-            for &byte in &buf[..read] {
-                hash ^= u64::from(byte);
-                hash = hash.wrapping_mul(FNV_PRIME);
-            }
-            total += read as u64;
-            off += read;
+impl Fingerprint {
+    pub(crate) fn of<S: MemorySource + ?Sized>(source: &S, regions: &[Region]) -> Self {
+        let mut regions = regions.to_vec();
+        regions.sort_by_key(|r| r.base);
+        let blocks: Vec<Block> = regions
+            .iter()
+            .flat_map(|r| {
+                (0..r.size).step_by(BLOCK).map(|at| Block {
+                    base: r.base + at,
+                    len: BLOCK.min(r.size - at),
+                })
+            })
+            .collect();
+        let pool = Pool::default();
+        // Spreading out just a few takes longer than hashing them one after the other.
+        if blocks.len() > 4
+            && let Some(hasher) = ChunkHasher::new(fnv::OFFSET, regions.iter().map(|r| r.size))
+        {
+            blocks::feed(source, S::view, &blocks, &pool, None, &hasher);
+            return hasher.finish().into();
         }
+
+        let (mut hash, mut total) = (fnv::OFFSET, 0);
+        let mut scratch = Vec::new();
+        for region in &regions {
+            let mut done = 0;
+            while done < region.size {
+                let want = BLOCK.min(region.size - done);
+                let bytes = memory::window(source, region.base + done, want, &mut scratch);
+                if bytes.is_empty() {
+                    break;
+                }
+                hash = fnv::serial(hash, bytes);
+                done += bytes.len();
+            }
+            total += done as u64;
+        }
+        (hash, total).into()
     }
-    (hash, total)
+}
+
+impl From<(u64, u64)> for Fingerprint {
+    fn from((hash, bytes): (u64, u64)) -> Self {
+        Self { hash, bytes }
+    }
 }
 
 /// Read the COFF `Machine` field of the module mapped at `module_base`, for architecture checks.
@@ -85,10 +111,17 @@ fn pe_timestamp<S: MemorySource>(source: &S, module_base: usize) -> Option<u32> 
 impl BuildStamp {
     #[must_use]
     pub fn capture<S: MemorySource>(source: &S, module_base: usize, regions: &[Region]) -> Self {
-        let (hash, bytes) = fingerprint(source, regions);
+        Self::new(source, module_base, Fingerprint::of(source, regions))
+    }
+
+    pub(crate) fn new<S: MemorySource>(
+        source: &S,
+        module_base: usize,
+        fingerprint: Fingerprint,
+    ) -> Self {
         Self {
-            hash,
-            bytes,
+            hash: fingerprint.hash,
+            bytes: fingerprint.bytes,
             timestamp: pe_timestamp(source, module_base).unwrap_or(0),
             version: None,
         }
@@ -150,12 +183,46 @@ mod tests {
             size: 8,
         }];
         let a = BufferSource::new(0x1000, vec![1, 2, 3, 4, 5, 6, 7, 8]);
-        let (ha, n) = fingerprint(&a, &regions);
-        assert_eq!(n, 8);
-        assert_eq!(fingerprint(&a, &regions), (ha, n));
+        let first = Fingerprint::of(&a, &regions);
+        assert_eq!(first.bytes, 8);
+        assert_eq!(Fingerprint::of(&a, &regions), first);
 
         let b = BufferSource::new(0x1000, vec![1, 2, 3, 4, 5, 6, 7, 9]);
-        assert_ne!(fingerprint(&b, &regions).0, ha);
+        assert_ne!(Fingerprint::of(&b, &regions).hash, first.hash);
+    }
+
+    #[test]
+    fn a_region_is_hashed_up_to_its_first_unreadable_byte() {
+        // Readable except for one page in the middle of a block, and never lent as a view.
+        struct Holey(Vec<u8>, std::ops::Range<usize>);
+        impl MemorySource for Holey {
+            fn read_into(&self, address: usize, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.1.contains(&address) {
+                    return Err(std::io::Error::other("guard page"));
+                }
+                let stop = if address < self.1.start {
+                    self.1.start
+                } else {
+                    self.0.len()
+                };
+                let n = buf.len().min(stop.saturating_sub(address));
+                buf[..n].copy_from_slice(&self.0[address..address + n]);
+                Ok(n)
+            }
+        }
+        let data: Vec<u8> = (0..BLOCK * 6).map(|i| (i * 7 + i / 251) as u8).collect();
+        let hole = 2 * BLOCK + 0x3000..2 * BLOCK + 0x4000;
+        let whole = [Region {
+            base: 0,
+            size: data.len(),
+        }];
+        let prefix = [Region {
+            base: 0,
+            size: hole.start,
+        }];
+        let expected = Fingerprint::of(&BufferSource::new(0, data.clone()), &prefix);
+        assert_eq!(expected.bytes, hole.start as u64);
+        assert_eq!(Fingerprint::of(&Holey(data, hole), &whole), expected);
     }
 
     #[test]

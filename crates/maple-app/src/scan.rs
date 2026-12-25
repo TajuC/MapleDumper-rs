@@ -10,7 +10,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use maple_core::pattern::Pattern;
-use maple_core::{Arch, BuildStamp, FileImage, Kind, MemorySource, Region};
+use maple_core::{Arch, FileImage, Kind, MemorySource, Region};
 
 use crate::history;
 use crate::jobs::JobId;
@@ -316,7 +316,7 @@ fn scan_module<S: MemorySource + Sync>(
     let bytes_scanned: u64 = regions.iter().map(|r| r.size as u64).sum();
     let region_count = regions.len();
     let scan_started = Instant::now();
-    let result = maple_core::scan_live(
+    let (result, mut stamp) = maple_core::scan_live_stamped(
         m.source,
         m.base,
         m.size,
@@ -359,7 +359,6 @@ fn scan_module<S: MemorySource + Sync>(
         })
         .collect();
 
-    let mut stamp = BuildStamp::capture(m.source, m.base, &m.code_regions);
     stamp.version = m.version;
 
     let module_addr = m.base;

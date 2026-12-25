@@ -1,11 +1,74 @@
 use std::io;
 
-/// A source of bytes addressed by absolute virtual address (a live process or a mapped file).
-pub trait MemorySource {
+/// A source of bytes addressed by absolute virtual address (a live process or a mapped file). Scans
+/// share one source across worker threads, hence `Sync`.
+pub trait MemorySource: Sync {
     /// Read into `buf` starting at `address`, returning how many bytes were written. An
     /// implementation writes only `buf[..n]` for the returned `n` and never reads `buf`. A short
     /// return means the readable range ended; it is not an error.
     fn read_into(&self, address: usize, buf: &mut [u8]) -> io::Result<usize>;
+
+    /// [`read_into`](Self::read_into) for a buffer of zeros. Where a source has nothing but zeros to give,
+    /// it can leave those that are there, and the memory under them unused.
+    fn read_into_zeros(&self, address: usize, zeros: &mut [u8]) -> io::Result<usize> {
+        self.read_into(address, zeros)
+    }
+
+    /// Borrow exactly the bytes `read_into` would copy for this range, when the source already holds
+    /// all of them contiguously in local memory. `None` just means the caller has to copy.
+    fn view(&self, _address: usize, _len: usize) -> Option<&[u8]> {
+        None
+    }
+
+    /// [`view`](Self::view) for a job that goes over the bytes only once. The two differ where getting at
+    /// borrowed bytes is slower than copying them, but pays off for those who come back to them.
+    fn view_once(&self, address: usize, len: usize) -> Option<&[u8]> {
+        self.view(address, len)
+    }
+}
+
+/// The bytes of `[address, address + len)`: borrowed when the source can lend them, otherwise read into
+/// `scratch`, which only ever grows so that a worker reuses one buffer for every block. The result is
+/// shorter than `len` when the readable range ends early.
+pub(crate) fn window<'b, S: MemorySource + ?Sized>(
+    source: &'b S,
+    address: usize,
+    len: usize,
+    scratch: &'b mut Vec<u8>,
+) -> &'b [u8] {
+    match source.view(address, len) {
+        Some(bytes) => bytes,
+        None => read(source, address, len, scratch),
+    }
+}
+
+/// [`window`] for a job that goes over the bytes only once.
+pub(crate) fn window_once<'b, S: MemorySource + ?Sized>(
+    source: &'b S,
+    address: usize,
+    len: usize,
+    scratch: &'b mut Vec<u8>,
+) -> &'b [u8] {
+    match source.view_once(address, len) {
+        Some(bytes) => bytes,
+        None => read(source, address, len, scratch),
+    }
+}
+
+fn read<'b, S: MemorySource + ?Sized>(
+    source: &S,
+    address: usize,
+    len: usize,
+    scratch: &'b mut Vec<u8>,
+) -> &'b [u8] {
+    if scratch.len() < len {
+        scratch.resize(len, 0);
+    }
+    let read = source
+        .read_into(address, &mut scratch[..len])
+        .unwrap_or(0)
+        .min(len);
+    &scratch[..read]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +155,11 @@ impl MemorySource for BufferSource {
         buf[..n].copy_from_slice(&self.data[offset..offset + n]);
         Ok(n)
     }
+
+    fn view(&self, address: usize, len: usize) -> Option<&[u8]> {
+        let offset = address.checked_sub(self.base)?;
+        self.data.get(offset..offset.checked_add(len)?)
+    }
 }
 
 #[cfg(test)]
@@ -160,6 +228,18 @@ mod tests {
         let mut buf = [0u8; 3];
         assert_eq!(src.read_into(0x1002, &mut buf).unwrap(), 3);
         assert_eq!(buf, [3, 4, 5]);
+    }
+
+    #[test]
+    fn a_view_is_lent_only_when_the_whole_range_is_held() {
+        let src = BufferSource::new(0x1000, vec![1, 2, 3]);
+        assert_eq!(src.view(0x1001, 2), Some(&[2u8, 3][..]));
+        assert_eq!(src.view(0x1001, 3), None);
+        assert_eq!(src.view(0x0FFF, 1), None);
+        assert_eq!(src.view(0x1000, usize::MAX), None);
+        let mut scratch = Vec::new();
+        assert_eq!(window(&src, 0x1001, 8, &mut scratch), &[2, 3]);
+        assert!(window(&src, 0x2000, 8, &mut scratch).is_empty());
     }
 
     #[test]

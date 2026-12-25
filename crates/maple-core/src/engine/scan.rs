@@ -1,13 +1,17 @@
+use crate::blocks::{self, BLOCK, Block, Bytes, Pool, Visit};
 use crate::domain::{
     ByteAnchor, ExpectedHits, FailureReason, FindingStatus, ResolveTrace, SectionKind, checked_rva,
 };
-use crate::memory::{MemorySource, Region};
+use crate::fnv::{self, ChunkHasher};
+use crate::memory::{self, MemorySource, Region};
 use crate::output::Finding;
 use crate::pattern::{Arch, Pattern};
 use crate::resolver::{self, Kind, ResolveDetail, ResolveFail, ResolveOp, ResolverSpec};
-use crate::scanner::{self, CompiledPattern, ScannerIndex};
-use rayon::prelude::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::scanner::{CodeStats, CompiledPattern, ScannerIndex};
+use crate::stamp::Fingerprint;
+use rayon::Scope;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Mutex, PoisonError};
 
 use super::types::{PatternRow, ReadGap, ScanResult, read_gap_warning};
 
@@ -56,16 +60,8 @@ struct Hit {
 // matches in full and the resolver has enough trailing bytes to decode.
 const RESOLVE_MARGIN: usize = 24;
 
-// Accept-window size per parallel work unit. Smaller windows load-balance better across cores;
-// profiling a 143 MB module on 16 cores put the knee at 256 KiB (~6x faster than the old 4 MiB).
-pub(super) const SCAN_CHUNK: usize = 1 << 18;
-
-// Above this many patterns the per-pattern AVX2 scan (one buffer pass per pattern) is replaced by a
-// single-pass multi-pattern index, so cost grows with the buffer plus matches, not buffer times
-// pattern count. The crossover is benchmark-driven (examples/scan_matrix.rs): on an 8 MiB code-like
-// buffer the index is roughly break-even at 10 patterns and 2x to 14x faster by 50, so 32 keeps the
-// well-tested AVX2 path for small sets while switching early enough to win on large ones.
-const MULTI_PATTERN_THRESHOLD: usize = 32;
+// Accept-window size per parallel work unit.
+pub(super) const SCAN_CHUNK: usize = BLOCK;
 
 pub(crate) fn read_range<S: MemorySource>(source: &S, base: usize, len: usize) -> Vec<u8> {
     let mut buf = vec![0u8; len];
@@ -74,8 +70,97 @@ pub(crate) fn read_range<S: MemorySource>(source: &S, base: usize, len: usize) -
     buf
 }
 
-// A streamed block: base address, accept-window length, and the accept+overlap bytes read.
-type Block = (usize, usize, Vec<u8>);
+// How much of the code is sampled to tune the pattern index, as evenly spread stretches.
+const SAMPLES: usize = 8;
+const SAMPLE_BYTES: usize = 1 << 14;
+
+// A stretch to find matches in. They may reach on to `end`, where the region it was taken from ends.
+#[derive(Clone, Copy)]
+struct Span {
+    base: usize,
+    size: usize,
+    end: usize,
+}
+
+impl Span {
+    fn of(region: &Region) -> Self {
+        Self {
+            base: region.base,
+            size: region.size,
+            end: region.end(),
+        }
+    }
+
+    fn units(&self, block: usize, overlap: usize) -> impl Iterator<Item = Unit> {
+        (0..self.size).step_by(block).map(move |off| {
+            let base = self.base + off;
+            let accept = block.min(self.size - off);
+            Unit {
+                base,
+                accept,
+                read: (accept + overlap).min(self.end - base),
+            }
+        })
+    }
+}
+
+// One block of a span: matches starting in `[base, base + accept)` belong to it, and `read` bytes are
+// needed to see all of them, so a match straddling two blocks is counted by the one it starts in.
+struct Unit {
+    base: usize,
+    accept: usize,
+    read: usize,
+}
+
+/// Cut `regions` into the parts that are in `code`, ascending, and the rest. `None` unless each of `code`
+/// lies in exactly one of the regions.
+fn cut_out(regions: &[Region], code: &[Region]) -> Option<(Vec<Span>, Vec<Span>)> {
+    let mut code = code.to_vec();
+    code.sort_by_key(|part| part.base);
+    let (mut inside, mut outside) = (Vec::new(), Vec::new());
+    for region in regions {
+        let span = |from: usize, to: usize| {
+            Some(Span {
+                base: from,
+                size: to.checked_sub(from)?,
+                end: region.end(),
+            })
+        };
+        let mut at = region.base;
+        for part in code
+            .iter()
+            .filter(|part| part.base >= region.base && part.end() <= region.end())
+        {
+            outside.push(span(at, part.base)?);
+            inside.push(span(part.base, part.end())?);
+            at = part.end();
+        }
+        outside.push(span(at, region.end())?);
+    }
+    inside.sort_by_key(|span| span.base);
+    let covered = inside.iter().map(|span| (span.base, span.size));
+    covered
+        .eq(code.iter().map(|part| (part.base, part.size)))
+        .then_some((inside, outside))
+}
+
+fn sample_stats<S: MemorySource>(source: &S, units: &[Unit]) -> CodeStats {
+    let mut buffers = [const { Vec::new() }; SAMPLES];
+    let sample: Vec<&[u8]> = buffers
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(k, buf)| {
+            let unit = units.get((2 * k + 1) * units.len() / (2 * SAMPLES))?;
+            Some(memory::window_once(
+                source,
+                unit.base,
+                unit.read.min(SAMPLE_BYTES),
+                buf,
+            ))
+        })
+        .collect();
+    CodeStats::of(&sample)
+}
 
 // Whether `addr` lands in an executable region. `None` when no executable regions were supplied,
 // so the caller cannot validate a section and must not invent a verdict.
@@ -146,8 +231,8 @@ fn build_trace(
         match_rva: checked_rva(match_addr, module_base, module_size).ok(),
         instruction_offset: detail.map_or(0, |d| d.instruction_offset),
         operand_index: detail.and_then(|d| d.operand_index),
-        mnemonic: detail.and_then(|d| d.mnemonic.clone()),
-        operand_kind: detail.and_then(|d| d.operand_kind.clone()),
+        mnemonic: detail.and_then(ResolveDetail::mnemonic_name),
+        operand_kind: detail.and_then(ResolveDetail::operand_kind_name),
         raw: detail.and_then(|d| d.raw),
         target_address,
         target_rva,
@@ -344,6 +429,63 @@ where
     )
 }
 
+/// Scan like [`scan_in`] and take the fingerprint of the code regions on the way, so that no block of them
+/// has to be read twice and each is hashed while it is still in cache from being scanned.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_in_fingerprinting<S>(
+    source: &S,
+    module_base: usize,
+    module_size: usize,
+    regions: &[Region],
+    code_regions: &[Region],
+    patterns: &[Pattern],
+    arch: Arch,
+    cancel: Option<&AtomicBool>,
+) -> (ScanResult, Fingerprint)
+where
+    S: MemorySource + Sync,
+{
+    let pool = Pool::default();
+    let cut = cut_out(regions, code_regions).and_then(|(code, rest)| {
+        let hasher = ChunkHasher::new(fnv::OFFSET, code.iter().map(|span| span.size))?;
+        Some((hasher, [code, rest].concat()))
+    });
+    let Some((hasher, spans)) = cut else {
+        return rayon::join(
+            || {
+                scan_in(
+                    source,
+                    module_base,
+                    module_size,
+                    regions,
+                    code_regions,
+                    patterns,
+                    arch,
+                    cancel,
+                )
+            },
+            || Fingerprint::of(source, code_regions),
+        );
+    };
+    let module = Module {
+        source,
+        base: module_base,
+        size: module_size,
+        code_regions,
+        arch,
+    };
+    let result = scan_spans(
+        &module,
+        &spans,
+        BLOCK,
+        patterns,
+        cancel,
+        &pool,
+        Some(&hasher),
+    );
+    (result, hasher.finish().into())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn scan_chunked<S>(
     source: &S,
@@ -359,6 +501,36 @@ pub(super) fn scan_chunked<S>(
 where
     S: MemorySource + Sync,
 {
+    let module = Module {
+        source,
+        base: module_base,
+        size: module_size,
+        code_regions,
+        arch,
+    };
+    let spans: Vec<Span> = regions.iter().map(Span::of).collect();
+    let pool = Pool::default();
+    scan_spans(&module, &spans, chunk.max(1), patterns, cancel, &pool, None)
+}
+
+struct Module<'a, S> {
+    source: &'a S,
+    base: usize,
+    size: usize,
+    code_regions: &'a [Region],
+    arch: Arch,
+}
+
+/// Scan `spans` block by block. The first ones go on to `hasher`, if there is one, once they are scanned.
+fn scan_spans<'a, S: MemorySource>(
+    module: &Module<'a, S>,
+    spans: &[Span],
+    block: usize,
+    patterns: &[Pattern],
+    cancel: Option<&AtomicBool>,
+    pool: &'a Pool,
+    hasher: Option<&ChunkHasher<'a>>,
+) -> ScanResult {
     let compiled = compile_patterns(patterns);
 
     let max_len = compiled
@@ -367,142 +539,134 @@ where
         .max()
         .unwrap_or(1);
     let overlap = max_len.max(RESOLVE_MARGIN);
-    let block = chunk.max(1);
+    let units: Vec<Unit> = spans
+        .iter()
+        .flat_map(|span| span.units(block, overlap))
+        .collect();
+    let blocks: Vec<Block> = units
+        .iter()
+        .map(|unit| Block {
+            base: unit.base,
+            len: unit.read,
+        })
+        .collect();
+    let code = match hasher.map_or(0, ChunkHasher::blocks) {
+        0 => &units[..],
+        hashed => &units[..hashed],
+    };
+    let index = ScannerIndex::build_for(
+        compiled
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.cp.as_ref().map(|cp| (i, cp))),
+        &sample_stats(module.source, code),
+    );
 
-    // Above a pattern-count threshold, scan each block once with a multi-pattern index instead of
-    // once per pattern; below it the tuned per-pattern AVX2 path is kept.
-    let index = (patterns.len() >= MULTI_PATTERN_THRESHOLD).then(|| {
-        ScannerIndex::build(
-            compiled
-                .iter()
-                .enumerate()
-                .filter_map(|(i, c)| c.cp.as_ref().map(|cp| (i, cp))),
-        )
-    });
+    let scanning = Scanning {
+        module,
+        units,
+        compiled: &compiled,
+        index,
+        hits: Mutex::default(),
+        read_gaps: Mutex::default(),
+        hasher,
+    };
+    blocks::feed(
+        module.source,
+        S::view_once,
+        &blocks,
+        pool,
+        cancel,
+        &scanning,
+    );
 
-    // A few reader threads stream region windows into the channel while the rayon pool scans them.
-    // Each hit is kept only by the window covering its start, so a match straddling a boundary is
-    // counted once no matter which reader produced it or in what order blocks arrive.
-    let mut units: Vec<(usize, usize, usize)> = Vec::new();
-    for region in regions {
-        let mut off = 0;
-        while off < region.size {
-            let accept = block.min(region.size - off);
-            let read_len = (accept + overlap).min(region.size - off);
-            units.push((region.base + off, accept, read_len));
-            off += accept;
-        }
-    }
-    let units = &units;
-    let readers = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .clamp(1, 4);
+    let hits = scanning.hits.into_inner();
+    let read_gaps = scanning.read_gaps.into_inner();
+    summarize(
+        patterns,
+        &compiled,
+        &hits.unwrap_or_else(PoisonError::into_inner),
+        read_gaps.unwrap_or_else(PoisonError::into_inner),
+        module.base,
+        module.size,
+    )
+}
 
-    // A reader that gets back fewer bytes than it asked for has hit an unreadable hole; record the
-    // gap so partial coverage is reported instead of silently dropped.
-    let read_gaps_lock = std::sync::Mutex::new(Vec::<ReadGap>::new());
-    let read_gaps_ref = &read_gaps_lock;
+// Finds and resolves the matches in each block.
+struct Scanning<'a, 'b, S> {
+    module: &'b Module<'a, S>,
+    units: Vec<Unit>,
+    compiled: &'b [CompiledPat],
+    index: ScannerIndex<'b>,
+    hits: Mutex<Vec<Hit>>,
+    // A block that comes back shorter than asked for has hit an unreadable hole; the gap is recorded so
+    // partial coverage is reported instead of silently dropped.
+    read_gaps: Mutex<Vec<ReadGap>>,
+    hasher: Option<&'b ChunkHasher<'a>>,
+}
 
-    let hits: Vec<Hit> = std::thread::scope(|scope| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Block>(readers * 2 + 4);
-        for w in 0..readers {
-            let tx = tx.clone();
-            scope.spawn(move || {
-                let mut i = w;
-                while i < units.len() {
-                    // Stop issuing reads the moment a cancel lands: the reads dominate a live scan's
-                    // wall time, so dropping out here is what makes the Stop button actually halt work
-                    // rather than just relabel the UI.
-                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                        return;
-                    }
-                    let (base, accept, read_len) = units[i];
-                    let buf = read_range(source, base, read_len);
-                    if buf.len() < read_len
-                        && let Ok(mut gaps) = read_gaps_ref.lock()
-                    {
-                        gaps.push(ReadGap {
-                            base,
-                            requested: read_len,
-                            got: buf.len(),
-                        });
-                    }
-                    if tx.send((base, accept, buf)).is_err() {
-                        return;
-                    }
-                    i += readers;
-                }
+impl<'a, S: MemorySource> Visit<'a> for Scanning<'a, '_, S> {
+    fn visit<'s>(&'s self, index: usize, bytes: Bytes<'a>, scope: &Scope<'s>)
+    where
+        'a: 's,
+    {
+        let unit = &self.units[index];
+        if bytes.len() < unit.read
+            && let Ok(mut gaps) = self.read_gaps.lock()
+        {
+            gaps.push(ReadGap {
+                base: unit.base,
+                requested: unit.read,
+                got: bytes.len(),
             });
         }
-        drop(tx);
-        rx.into_iter()
-            .par_bridge()
-            .flat_map_iter(|(base, accept_len, buf)| {
-                let mut local = Vec::new();
-                if let Some(index) = index.as_ref() {
-                    index.scan(&buf, accept_len, |idx, off| {
-                        let addr = base + off;
-                        let pat = &compiled[idx];
-                        let (detail, outcome) = resolve(
-                            pat,
-                            source,
-                            module_base,
-                            module_size,
-                            code_regions,
-                            addr,
-                            &buf[off..],
-                            arch,
-                        );
-                        local.push(Hit {
-                            pattern_idx: idx,
-                            addr,
-                            detail,
-                            outcome,
-                        });
-                    });
-                } else {
-                    for (idx, pat) in compiled.iter().enumerate() {
-                        let Some(cp) = pat.cp.as_ref() else { continue };
-                        if buf.len() < cp.len() {
-                            continue;
-                        }
-                        for off in scanner::find_all(&buf, cp) {
-                            if off >= accept_len {
-                                continue;
-                            }
-                            let addr = base + off;
-                            let (detail, outcome) = resolve(
-                                pat,
-                                source,
-                                module_base,
-                                module_size,
-                                code_regions,
-                                addr,
-                                &buf[off..],
-                                arch,
-                            );
-                            local.push(Hit {
-                                pattern_idx: idx,
-                                addr,
-                                detail,
-                                outcome,
-                            });
-                        }
-                    }
-                }
-                local
-            })
-            .collect()
-    });
+        let mut found = Vec::new();
+        self.index.scan(&bytes, unit.accept, |idx, off| {
+            let addr = unit.base + off;
+            let (detail, outcome) = resolve(
+                &self.compiled[idx],
+                self.module.source,
+                self.module.base,
+                self.module.size,
+                self.module.code_regions,
+                addr,
+                &bytes[off..],
+                self.module.arch,
+            );
+            found.push(Hit {
+                pattern_idx: idx,
+                addr,
+                detail,
+                outcome,
+            });
+        });
+        if !found.is_empty()
+            && let Ok(mut hits) = self.hits.lock()
+        {
+            hits.extend(found);
+        }
+        if let Some(hasher) = self.hasher
+            && index < hasher.blocks()
+        {
+            hasher.visit(index, bytes, scope);
+        }
+    }
+}
 
-    let mut read_gaps = read_gaps_lock
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+// Turn the raw matches into one row per pattern and the values that can be exported.
+fn summarize(
+    patterns: &[Pattern],
+    compiled: &[CompiledPat],
+    hits: &[Hit],
+    mut read_gaps: Vec<ReadGap>,
+    module_base: usize,
+    module_size: usize,
+) -> ScanResult {
     read_gaps.sort_by_key(|g| g.base);
 
     let total_matches = hits.len();
     let mut by_pattern: Vec<Vec<&Hit>> = vec![Vec::new(); patterns.len()];
-    for hit in &hits {
+    for hit in hits {
         by_pattern[hit.pattern_idx].push(hit);
     }
 
@@ -951,9 +1115,9 @@ mod tests {
     }
 
     #[test]
-    fn scan_uses_multi_pattern_index_above_threshold() {
+    fn a_large_pattern_set_finds_every_pattern() {
         let base = 0x1000usize;
-        let count = MULTI_PATTERN_THRESHOLD + 4;
+        let count = 36;
         let mut data = vec![0u8; count * 8];
         let mut text = String::new();
         for i in 0..count {
@@ -972,6 +1136,132 @@ mod tests {
         let result = scan(&source, base, count * 8, &regions, &patterns, Arch::X64);
         assert_eq!(result.found.len(), count);
         assert!(result.not_found.is_empty());
+    }
+
+    fn assert_same(a: &ScanResult, b: &ScanResult) {
+        let rows = |r: &ScanResult| -> Vec<String> {
+            let row = |r: &PatternRow| {
+                format!(
+                    "{} {:?} {} {:?} {:?} {:?}",
+                    r.name, r.value, r.matches, r.status, r.candidates, r.trace
+                )
+            };
+            r.rows.iter().map(row).collect()
+        };
+        assert_eq!(rows(a), rows(b));
+        assert_eq!(a.findings, b.findings);
+        assert_eq!(a.total_matches, b.total_matches);
+        assert_eq!(a.warnings, b.warnings);
+    }
+
+    // Code of whole blocks and a rest, starting and ending in the middle of what is scanned, with matches
+    // across every kind of border.
+    #[test]
+    fn fingerprinting_on_the_way_changes_neither_the_scan_nor_the_fingerprint() {
+        const BASE: usize = 0x40_0000;
+        const SIZE: usize = 17 * BLOCK + 0x321;
+        let mut data: Vec<u8> = (0..SIZE).map(|i| (i * 31 + i / 977) as u8).collect();
+        let code = [
+            Region {
+                base: BASE + 9 * BLOCK,
+                size: 6 * BLOCK + 0x777,
+            },
+            Region {
+                base: BASE + 0x2345,
+                size: 7 * BLOCK + 0x10,
+            },
+        ];
+        let mark = [0xDE, 0xAD, 0xBE, 0xEF, 0x13, 0x37];
+        let borders = code.iter().flat_map(|c| [c.base, c.base + BLOCK, c.end()]);
+        for at in borders.chain([BASE + BLOCK, BASE + SIZE - 4 * BLOCK]) {
+            let at = at - BASE - 3;
+            data[at..at + mark.len()].copy_from_slice(&mark);
+        }
+        data[SIZE - mark.len()..].copy_from_slice(&mark);
+        let patterns = parse_patterns(
+            "Mark = DE AD BE EF 13 37\nPart = AD ? EF\nNone = 01 02 03 05 08 0D",
+            Arch::X64,
+        );
+        let whole = [Region {
+            base: BASE,
+            size: SIZE,
+        }];
+        let lent = BufferSource::new(BASE, data.clone());
+        for (regions, cap) in [
+            (&whole[..], SIZE),
+            (&code[..], SIZE),
+            (&whole[..], SIZE / 2),
+        ] {
+            let copied = CappedSource {
+                base: BASE,
+                data: data.clone(),
+                cap,
+            };
+            let alone = scan_in(
+                &copied,
+                BASE,
+                SIZE,
+                regions,
+                &code,
+                &patterns,
+                Arch::X64,
+                None,
+            );
+            assert!(alone.total_matches > 4);
+            let stamp = Fingerprint::of(&copied, &code);
+            let (result, fingerprint) = scan_in_fingerprinting(
+                &copied,
+                BASE,
+                SIZE,
+                regions,
+                &code,
+                &patterns,
+                Arch::X64,
+                None,
+            );
+            assert_same(&result, &alone);
+            assert_eq!(fingerprint, stamp);
+            if cap == SIZE {
+                let (result, fingerprint) = scan_in_fingerprinting(
+                    &lent,
+                    BASE,
+                    SIZE,
+                    regions,
+                    &code,
+                    &patterns,
+                    Arch::X64,
+                    None,
+                );
+                assert_same(&result, &alone);
+                assert_eq!(fingerprint, stamp);
+            }
+        }
+    }
+
+    #[test]
+    fn code_outside_the_scanned_regions_is_still_fingerprinted() {
+        let source = BufferSource::new(0x1000, (0..0x3000).map(|i| i as u8).collect());
+        let region = |base, size| Region { base, size };
+        let code = [region(0x1800, 0x1000)];
+        // Not scanned at all, scanned in part, and scanned twice.
+        for regions in [
+            vec![region(0x3000, 0x1000)],
+            vec![region(0x1000, 0x1000)],
+            vec![region(0x1000, 0x3000), region(0x1000, 0x3000)],
+        ] {
+            assert!(cut_out(&regions, &code).is_none());
+            let (_, fingerprint) = scan_in_fingerprinting(
+                &source,
+                0x1000,
+                0x3000,
+                &regions,
+                &code,
+                &parse_patterns("Any = 10 11 12", Arch::X64),
+                Arch::X64,
+                None,
+            );
+            assert_eq!(fingerprint, Fingerprint::of(&source, &code));
+        }
     }
 
     // A source that can only read the first `cap` bytes of its buffer, so a window past the cap reads

@@ -2,6 +2,7 @@
 //! same code thousands of times, so it runs against this local copy instead of paying a
 //! cross-process read per access, and the image cannot shift under it mid-analysis.
 
+use rayon::prelude::*;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -99,20 +100,21 @@ impl ModuleSnapshot {
         let mut data = vec![0u8; size];
         let mut unread = 0;
         for r in &regions {
-            let mut at = r.base;
-            while at < r.end() {
-                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "snapshot cancelled",
-                    ));
-                }
-                let n = READ_CHUNK.min(r.end() - at);
-                let off = at - base;
-                let got = src.read_into(at, &mut data[off..off + n]).unwrap_or(0);
-                unread += n - got.min(n);
-                at += n;
-            }
+            let off = r.base - base;
+            unread += data[off..off + r.size]
+                .par_chunks_mut(READ_CHUNK)
+                .enumerate()
+                .map(|(k, chunk)| {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "snapshot cancelled",
+                        ));
+                    }
+                    let got = src.read_into(r.base + k * READ_CHUNK, chunk).unwrap_or(0);
+                    Ok(chunk.len() - got.min(chunk.len()))
+                })
+                .sum::<io::Result<usize>>()?;
         }
         let bytes = BufferSource::new(base, data);
         let arch = pe_machine(&bytes, base)

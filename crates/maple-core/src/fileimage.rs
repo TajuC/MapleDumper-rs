@@ -1,5 +1,7 @@
+use crate::filebytes::FileBytes;
 use crate::memory::{MemorySource, Region, coalesce};
 use crate::pattern::Arch;
+use rayon::prelude::*;
 use std::io;
 use std::path::Path;
 
@@ -12,7 +14,7 @@ pub enum RelocKind {
 
 /// Lets the signature generator query loader-patched bytes without depending on `FileImage`
 /// concretely (so it stays testable over `BufferSource`, which has no relocations).
-pub trait RelocLookup {
+pub trait RelocLookup: Sync {
     fn is_relocated(&self, rva: usize) -> bool;
     fn reloc_kind_at(&self, rva: usize) -> Option<RelocKind>;
 }
@@ -49,7 +51,7 @@ struct Reloc {
 }
 
 pub struct FileImage {
-    data: Vec<u8>,
+    data: FileBytes,
     image_base: usize,
     size_of_image: usize,
     arch: Arch,
@@ -86,14 +88,29 @@ fn entropy_is_packing_signal(entropy: f64, section_len: usize, corroborated: boo
     entropy > 7.2 && (section_len >= 0x4000 || corroborated)
 }
 
+// Runs of one byte value make a single counter wait on its own last store, so four take turns.
+fn byte_counts(bytes: &[u8]) -> [u64; 256] {
+    let mut counts = [[0u32; 256]; 4];
+    let (quads, rest) = bytes.as_chunks::<4>();
+    for quad in quads {
+        for (table, &b) in counts.iter_mut().zip(quad) {
+            table[b as usize] += 1;
+        }
+    }
+    for &b in rest {
+        counts[0][b as usize] += 1;
+    }
+    std::array::from_fn(|b| counts.iter().map(|t| u64::from(t[b])).sum())
+}
+
 fn shannon_entropy(bytes: &[u8]) -> f64 {
     if bytes.is_empty() {
         return 0.0;
     }
-    let mut counts = [0u64; 256];
-    for &b in bytes {
-        counts[b as usize] += 1;
-    }
+    let counts = bytes
+        .par_chunks(1 << 20)
+        .map(byte_counts)
+        .reduce(|| [0; 256], |a, b| std::array::from_fn(|k| a[k] + b[k]));
     let len = bytes.len() as f64;
     let mut h = 0.0;
     for &c in &counts {
@@ -108,10 +125,11 @@ fn shannon_entropy(bytes: &[u8]) -> f64 {
 
 impl FileImage {
     pub fn open(path: &Path) -> io::Result<Self> {
-        Self::parse(std::fs::read(path)?)
+        Self::parse(FileBytes::load(path)?)
     }
 
-    fn parse(data: Vec<u8>) -> io::Result<Self> {
+    fn parse(data: impl Into<FileBytes>) -> io::Result<Self> {
+        let data = data.into();
         let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
         if data.len() < 0x40 || &data[0..2] != b"MZ" {
             return Err(bad("not a PE image (missing MZ)"));
@@ -367,6 +385,7 @@ impl FileImage {
 
     #[must_use]
     pub fn pack_report(&self) -> PackReport {
+        self.data.preload();
         let mut reasons = Vec::new();
         let mut entropy_hits: Vec<(String, f64, usize)> = Vec::new();
         let mut max_entropy = 0.0f64;
@@ -446,8 +465,15 @@ impl FileImage {
     }
 }
 
-impl MemorySource for FileImage {
-    fn read_into(&self, address: usize, buf: &mut [u8]) -> io::Result<usize> {
+impl FileImage {
+    /// Hand each stretch of `buf` to `fill`, together with where in the file it is, or `None` for one
+    /// that is zero in memory without being in the file. Returns how much of `buf` the image covers.
+    fn assemble(
+        &self,
+        address: usize,
+        buf: &mut [u8],
+        mut fill: impl FnMut(Option<usize>, &mut [u8]),
+    ) -> io::Result<usize> {
         if address < self.image_base {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
@@ -463,17 +489,55 @@ impl MemorySource for FileImage {
             if run == 0 {
                 break;
             }
-            let backed = backed_len.min(run);
-            if backed > 0 {
-                buf[filled..filled + backed]
-                    .copy_from_slice(&self.data[file_off..file_off + backed]);
+            let (backed, zero) = buf[filled..filled + run].split_at_mut(backed_len.min(run));
+            // Without any bytes there, the offset may lie past the end of the file.
+            if !backed.is_empty() {
+                fill(Some(file_off), backed);
             }
-            for b in &mut buf[filled + backed..filled + run] {
-                *b = 0;
-            }
+            fill(None, zero);
             filled += run;
         }
         Ok(filled)
+    }
+}
+
+impl MemorySource for FileImage {
+    fn read_into(&self, address: usize, buf: &mut [u8]) -> io::Result<usize> {
+        self.assemble(address, buf, |file_off, part| match file_off {
+            Some(at) => self.data.copy_to(at, part),
+            None => part.fill(0),
+        })
+    }
+
+    fn read_into_zeros(&self, address: usize, zeros: &mut [u8]) -> io::Result<usize> {
+        self.assemble(address, zeros, |file_off, part| {
+            if let Some(at) = file_off {
+                self.data.copy_to(at, part);
+            }
+        })
+    }
+
+    fn view(&self, address: usize, len: usize) -> Option<&[u8]> {
+        let rva = address.checked_sub(self.image_base)?;
+        if rva >= self.size_of_image {
+            return None;
+        }
+        // Only bytes the file really holds can be lent; a zero-filled tail or a range crossing into
+        // the next section has to be assembled by `read_into`.
+        let (_, file_off, backed) = self.segment_at(rva);
+        if len > backed {
+            return None;
+        }
+        self.data.preload();
+        Some(&self.data[file_off..file_off + len])
+    }
+
+    fn view_once(&self, address: usize, len: usize) -> Option<&[u8]> {
+        if self.data.in_memory() {
+            self.view(address, len)
+        } else {
+            None
+        }
     }
 }
 
@@ -797,6 +861,22 @@ mod tests {
                 size: 0x20
             }]
         );
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn a_section_whose_data_lies_past_eof_reads_as_zeros() {
+        let mut d = build_pe(false, None);
+        let sec = (0x40 + 4 + 20) + 0xF0;
+        let past = d.len() as u32 + 0x1000;
+        d[sec + 0x14..sec + 0x18].copy_from_slice(&past.to_le_bytes()); // PointerToRawData
+        let img = FileImage::parse(d).unwrap();
+        let mut buf = [0xFFu8; 0x20];
+        assert_eq!(img.read_into(0x1_4000_1000, &mut buf).unwrap(), 0x20);
+        assert_eq!(buf, [0; 0x20]);
+        assert_eq!(img.read_into_zeros(0x1_4000_1000, &mut buf).unwrap(), 0x20);
+        assert_eq!(buf, [0; 0x20]);
+        assert!(img.view(0x1_4000_1000, 1).is_none());
     }
 
     #[test]

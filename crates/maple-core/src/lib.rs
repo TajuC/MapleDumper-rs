@@ -8,11 +8,14 @@
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod asmscan;
+mod blocks;
 pub mod categorizer;
 pub mod diff;
 pub mod domain;
 pub mod engine;
+mod filebytes;
 pub mod fileimage;
+mod fnv;
 pub mod health;
 pub mod live;
 pub mod memory;
@@ -39,7 +42,7 @@ pub use engine::{
 };
 pub use fileimage::{FileImage, PackReport, RelocKind};
 pub use health::{Lint, lint};
-pub use live::{apply_string_anchors, scan_live};
+pub use live::{apply_string_anchors, scan_live, scan_live_stamped};
 pub use memory::{MemorySource, Region};
 pub use output::Finding;
 pub use pattern::{Arch, Pattern, Signature, arch_mismatch};

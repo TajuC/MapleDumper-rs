@@ -84,7 +84,7 @@ fn scan_source<S: MemorySource + Sync>(
     if !json {
         println!("[+] scanning {} regions", layout.regions.len());
     }
-    let result = maple_core::scan_live(
+    maple_core::scan_live_stamped(
         source,
         layout.base,
         layout.size,
@@ -93,9 +93,7 @@ fn scan_source<S: MemorySource + Sync>(
         patterns,
         arch,
         None,
-    );
-    let stamp = BuildStamp::capture(source, layout.base, &layout.code_regions);
-    (result, stamp)
+    )
 }
 
 fn scan_file(path: &Path, a: &ScanArgs, cfg: &Config, json: bool) -> Result<Scanned, CliError> {

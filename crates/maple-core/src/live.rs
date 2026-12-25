@@ -5,11 +5,12 @@
 //! layer with no knowledge of signature generation.
 
 use crate::domain::FindingStatus;
-use crate::engine::{ScanResult, scan_in};
+use crate::engine::{ScanResult, scan_in, scan_in_fingerprinting};
 use crate::memory::{MemorySource, Region};
 use crate::output::Finding;
 use crate::pattern::{Arch, Pattern};
 use crate::sigmaker::{ImageInput, resolve_string_anchor};
+use crate::stamp::BuildStamp;
 use std::sync::atomic::AtomicBool;
 
 /// Resolve string-anchored patterns against an image view, live target or file, and fold the results
@@ -82,6 +83,70 @@ where
         arch,
         cancel,
     );
+    find_string_anchors(
+        &mut result,
+        source,
+        module_base,
+        module_size,
+        regions,
+        code_regions,
+        patterns,
+        arch,
+    );
+    result
+}
+
+/// [`scan_live`] together with the identity of the build it ran against. Every front-end needs both, and
+/// each means reading all of the code, so they are done in one go. A cancelled scan leaves the stamp as
+/// incomplete as the result.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_live_stamped<S>(
+    source: &S,
+    module_base: usize,
+    module_size: usize,
+    regions: &[Region],
+    code_regions: &[Region],
+    patterns: &[Pattern],
+    arch: Arch,
+    cancel: Option<&AtomicBool>,
+) -> (ScanResult, BuildStamp)
+where
+    S: MemorySource + Sync,
+{
+    let (mut result, fingerprint) = scan_in_fingerprinting(
+        source,
+        module_base,
+        module_size,
+        regions,
+        code_regions,
+        patterns,
+        arch,
+        cancel,
+    );
+    find_string_anchors(
+        &mut result,
+        source,
+        module_base,
+        module_size,
+        regions,
+        code_regions,
+        patterns,
+        arch,
+    );
+    (result, BuildStamp::new(source, module_base, fingerprint))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_string_anchors<S: MemorySource + Sync>(
+    result: &mut ScanResult,
+    source: &S,
+    module_base: usize,
+    module_size: usize,
+    regions: &[Region],
+    code_regions: &[Region],
+    patterns: &[Pattern],
+    arch: Arch,
+) {
     if patterns.iter().any(|p| p.string_anchor.is_some()) {
         let img = ImageInput {
             label: String::new(),
@@ -97,14 +162,13 @@ where
             pack_reasons: Vec::new(),
             reloc: None,
         };
-        apply_string_anchors(&mut result, &img, patterns);
+        apply_string_anchors(result, &img, patterns);
     }
-    result
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_string_anchors, scan_live};
+    use super::{BuildStamp, apply_string_anchors, scan_live, scan_live_stamped};
     use crate::domain::FindingStatus;
     use crate::engine::{scan, scan_in};
     use crate::memory::{BufferSource, Region};
@@ -224,6 +288,32 @@ mod tests {
         assert_eq!(live.rows.len(), reference.rows.len());
         assert!(live.found.contains(&"Stat".to_string()));
         assert!(live.findings.iter().any(|f| f.name == "Mark"));
+    }
+
+    #[test]
+    fn a_stamped_scan_is_the_scan_and_the_stamp() {
+        let base = 0x1000usize;
+        let mut mem = vec![0u8; 0x200];
+        mem[0x150..0x154].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let source = BufferSource::new(base, mem);
+        let regions = [Region { base, size: 0x200 }];
+        let code = [Region {
+            base: base + 0x100,
+            size: 0x100,
+        }];
+        let patterns = parse_patterns("Mark = DE AD BE EF", Arch::X86);
+        let (result, stamp) = scan_live_stamped(
+            &source,
+            base,
+            0x200,
+            &regions,
+            &code,
+            &patterns,
+            Arch::X86,
+            None,
+        );
+        assert_eq!(result.found, vec!["Mark".to_string()]);
+        assert_eq!(stamp, BuildStamp::capture(&source, base, &code));
     }
 
     #[test]
