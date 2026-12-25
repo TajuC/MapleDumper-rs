@@ -23,21 +23,29 @@ output writers.
 
 - `pattern.rs` parses pattern text (strict and lenient) into a `Signature` plus an optional typed
   resolve plan.
-- `scanner.rs` compiles a `Signature` to a `CompiledPattern` anchored on its rarest fixed byte, and
-  matches it with an AVX2 path (runtime-detected, scalar fallback) or a single-pass multi-pattern index.
+- `scanner/` compiles a `Signature` to a `CompiledPattern` anchored on its two rarest fixed bytes and
+  matches it with an AVX2 path (runtime-detected, scalar fallback). `index.rs` checks many patterns in a
+  single pass, and `refs.rs` finds the code that refers to an address.
 - `resolver.rs` lowers a resolve plan to a granular operation and executes it by decoding instructions
   (never by byte-scanning), with a typed failure taxonomy.
-- `engine/` orchestrates the scan (`scan.rs`): reader threads stream fixed-size blocks through a
-  bounded channel while a rayon pool scans them, then resolves matches and records partial-read gaps.
-  `types.rs` holds the result vocabulary and `profile.rs` the read/scan/resolve benchmark pipeline.
+- `engine/` orchestrates the scan (`scan.rs`): it finds and resolves the matches in each block, passes the
+  code blocks on to be fingerprinted, and records partial-read gaps. `types.rs` holds the result
+  vocabulary and `profile.rs` the read/scan/resolve benchmark pipeline.
+- `blocks.rs` feeds a source to the thread pool block by block, with a few tasks reading and the others
+  working on what they bring in.
+- `stamp.rs` identifies a build by the FNV-1a hash of its code. `fnv.rs` computes that hash in parallel;
+  the value is part of saved history and exported headers, so it has to stay the same.
 - `fileimage.rs` is a bounds-checked, fuzz-tested PE32/PE32+ reader (sections, relocations, pack
-  detection, RVA mapping).
+  detection, RVA mapping). `filebytes.rs` holds the file, mapped where that is safe.
 - `process.rs` (Windows) enumerates processes, modules, and memory regions with least-privilege,
   RAII-wrapped handles and partial-read tolerance.
 - `sigmaker/` is the Signature Maker: `mod.rs` (generation and the cross-build validation loop),
   `scoring.rs` (independent sub-scores blended into a final score the grade is read from),
   `identity.rs` (cross-build callee similarity), `types.rs` (the report data model), and the
-  relocation anchors `identity` (string), `imports`, `callers`, `vtable`, and `encoding`.
+  relocation anchors `identity` (string), `imports`, `callers`, `vtable`, `encoding`, and `fingerprint`.
+  `index.rs` keeps the facts about an image that several of them need, computed once on first use;
+  `sweep.rs` divides a linear disassembly between threads, and `lookup.rs` answers questions about
+  strings and constants in batches.
 
 ## Data flow (live scan)
 
@@ -58,8 +66,9 @@ function by a recompile-stable handle and mint a fresh per-build pattern.
 
 ## Concurrency and persistence
 
-The scan pipeline uses `std::thread::scope` with bounded reader threads, a bounded channel, and a rayon
-pool; results are collected and sorted for determinism. The desktop app runs commands on
+Work is spread over the rayon pool, and results are collected and sorted for determinism. Shared facts are
+computed without holding a lock, because a worker that waits for one could be the one that has to finish
+it. The desktop app runs commands on
 `spawn_blocking` with per-job cancellation tokens, and stores scan history in a local SQLite database
 with `user_version` migrations and content-hash de-duplication.
 

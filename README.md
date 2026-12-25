@@ -64,11 +64,11 @@ Windows). Or build from source (see [Build](#build)).
 
 **Engine (`maple-core`)**
 
-- Read/scan pipeline. A few reader threads stream the target's memory in parallel into a bounded
-  channel while the rayon thread pool scans each block as it lands, so reading and scanning overlap.
-  Work units are kept small (256 KiB) so the scan spreads evenly across every core.
-- AVX2 masked matcher that anchors each pattern on its rarest fixed byte (a static frequency table),
-  with a scalar fallback selected at runtime.
+- One pass over the code. A few readers bring in the target's memory block by block while the rest of
+  the thread pool scans each block, and fingerprints the build from it, as it lands. Blocks are small
+  (128 KiB), so the work spreads evenly and stays in each core's cache.
+- AVX2 masked matcher that anchors a pattern on its two rarest fixed bytes and checks a whole pattern
+  file in a single pass, with a scalar fallback selected at runtime.
 - Scans executable regions only by default, with a one-switch fallback to the full module, so a live
   dump reads far fewer bytes.
 - Wait-and-attach. Point it at a process that is not running yet and it polls, then attaches the
@@ -469,7 +469,7 @@ flowchart TB
     subgraph CORE["maple-core (one engine, both shells delegate to it)"]
         SRC["memory sources: process.rs (live, Windows), fileimage.rs (PE on disk)"]
         PAT["pattern.rs: grammar and parser"]
-        SCAN["scanner.rs: AVX2/scalar masked matcher, multi-pattern index"]
+        SCAN["scanner/: AVX2/scalar masked matcher, multi-pattern index"]
         RES["resolver.rs: decode-driven resolver (iced-x86)"]
         SIG["sigmaker/: cross-build Signature Maker, relocation anchors"]
         SRC --> SCAN
@@ -491,19 +491,30 @@ flowchart TB
 
 ## Performance
 
-The matcher anchors each pattern on its rarest fixed byte (a static frequency table), not the first
-one, so common bytes like `0x48` (REX.W) do not flood the prefilter. It uses an AVX2 path chosen at
-runtime via `is_x86_feature_detected!` with a scalar fallback. For large pattern sets it switches to
-a single-pass multi-pattern index, so cost grows with the buffer plus matches rather than the buffer
-times the pattern count.
+A single pattern is anchored on its two rarest fixed bytes, by how often each byte occurs in real client
+code, so common bytes like `0x48` (REX.W) do not flood the prefilter. Several patterns are checked in one
+pass: each is represented by the four bytes that are rarest in the code at hand, and shuffle lookups test
+32 positions against all of them at once, so cost grows with the buffer plus matches rather than the
+buffer times the pattern count. The AVX2 paths are chosen at runtime via `is_x86_feature_detected!`, each
+with a scalar fallback that is tested to report the same matches.
 
-Synthetic throughput (criterion `cargo bench`, 8 MiB code-like buffer) on the author's hardware: the
-single-pattern AVX2 path with a rarest-byte anchor scans at roughly 29 GiB/s, versus roughly 0.8 GiB/s
-when forced onto a common byte like `0x48`, about a 37x difference, which is exactly why the anchor
-heuristic exists. (The multi-pattern index path is scalar, so it trades that per-byte speed for
-O(buffer + matches) instead of O(buffer x patterns); the 29 GiB/s figure is the single-pattern case.) (`cargo run --release --example
-throughput` is a dependency-light equivalent.) These figures are synthetic and hardware-dependent;
-reproduce them locally with `cargo bench`.
+The Signature Maker keeps what it learns about a client, such as its instruction boundaries, call graph
+and vtables, for the next target, settles every length of a signature with one search, and drops a
+candidate as soon as it can no longer win.
+
+Whole command runs on the author's 8-core desktop, median, with the client files already in the file
+cache:
+
+| Command | Time |
+|---|---|
+| `scan --file`, 75 MB 64-bit client, 52 patterns | 22 ms |
+| `scan --file`, the same client, 315 patterns | 28 ms |
+| `mksig --rva`, two 9 MB clients | 15 ms |
+| `mksig --rva`, the 75 MB client, target without a unique byte signature | 46 to 73 ms |
+| `mksig --sig`, five 9 MB clients, signature that breaks between them | 172 ms |
+
+They are hardware-dependent. `cargo bench` measures the matcher and the generator on synthetic code, and
+`cargo run --release --example throughput` is a dependency-light equivalent for the former.
 
 Against a live process, `--profile` breaks the wall clock into its read, scan, and resolve phases
 (and sweeps work-unit sizes) so the tuning is measured, not guessed.
