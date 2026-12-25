@@ -2,7 +2,7 @@ use std::hint::black_box;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use maple_core::Signature;
-use maple_core::scanner::{CompiledPattern, find_all};
+use maple_core::scanner::{CompiledPattern, ScannerIndex, find_all};
 
 fn code_like_haystack(len: usize) -> Vec<u8> {
     let common = [0x00u8, 0x48, 0xFF, 0x8B, 0xCC, 0x40];
@@ -47,6 +47,31 @@ fn bench(c: &mut Criterion) {
         b.iter(|| black_box(find_all(black_box(&haystack), black_box(&common))));
     });
 
+    group.finish();
+
+    // Many patterns in one pass, each a distinct slice of the haystack with its operands masked, so every
+    // one of them occurs and the fingerprints are as code-like as the haystack.
+    let mut group = c.benchmark_group("scanner_index");
+    group.throughput(Throughput::Bytes(haystack.len() as u64));
+    for count in [8usize, 64, 512] {
+        let patterns: Vec<CompiledPattern> = (0..count)
+            .filter_map(|i| {
+                let at = (i * 16_183 + 97) % (haystack.len() - 16);
+                CompiledPattern::new(&Signature {
+                    bytes: haystack[at..at + 16].to_vec(),
+                    mask: (0..16).map(|k| !(5..9).contains(&k)).collect(),
+                })
+            })
+            .collect();
+        let index = ScannerIndex::build(patterns.iter().enumerate());
+        group.bench_function(format!("{count}_patterns"), |b| {
+            b.iter(|| {
+                let mut matches = 0usize;
+                index.scan(black_box(&haystack), haystack.len(), |_, _| matches += 1);
+                matches
+            });
+        });
+    }
     group.finish();
 }
 

@@ -1,6 +1,6 @@
-// Compares scanning many patterns the old way (one find_all pass per pattern) against the
-// single-pass ScannerIndex, across pattern counts and anchor styles, and prints CSV. This is the
-// evidence behind the engine's MULTI_PATTERN_THRESHOLD. Run with:
+// Compares scanning many patterns with one find_all pass each against the single-pass ScannerIndex,
+// across pattern counts and anchor styles, and prints CSV. This is the evidence behind using the index
+// from two patterns up. Run with:
 //   cargo run --release --example scan_matrix -p maple-core
 use maple_core::pattern::Signature;
 use maple_core::scanner::{CompiledPattern, ScannerIndex, find_all};
@@ -86,7 +86,7 @@ fn main() {
     let haystack = code_like(len, 0x9E37_79B9_7F4A_7C15);
     let gib = len as f64 / (1024.0 * 1024.0 * 1024.0);
     println!("patterns,style,approach,ms,gib_per_s,matches");
-    for &count in &[10usize, 50, 100, 500] {
+    for &count in &[1usize, 2, 4, 8, 16, 50, 100, 500] {
         for &(style, name) in &[
             (Style::Varied, "varied"),
             (Style::SharedAnchor, "shared_anchor"),
