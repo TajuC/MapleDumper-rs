@@ -63,13 +63,6 @@ const RESOLVE_MARGIN: usize = 24;
 // Accept-window size per parallel work unit.
 pub(super) const SCAN_CHUNK: usize = BLOCK;
 
-pub(crate) fn read_range<S: MemorySource>(source: &S, base: usize, len: usize) -> Vec<u8> {
-    let mut buf = vec![0u8; len];
-    let read = source.read_into(base, &mut buf).unwrap_or(0);
-    buf.truncate(read);
-    buf
-}
-
 // How much of the code is sampled to tune the pattern index, as evenly spread stretches.
 const SAMPLES: usize = 8;
 const SAMPLE_BYTES: usize = 1 << 14;
