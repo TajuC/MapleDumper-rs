@@ -186,6 +186,7 @@ mod tests {
             packed: false,
             pack_reasons: Vec::new(),
             reloc: None,
+            index: Default::default(),
         }
     }
 

@@ -12,16 +12,18 @@
 //! valid boundary. iced returns a one-byte invalid instruction on undecodable input, which resynchronises
 //! the stream, but a desync window can still both miss a real call and admit a stray one. The robust form
 //! seeds the sweep from known function starts (prologues, vtable slots, exports) and is deferred to the
-//! phase that needs the full graph. The model is rebuilt per call for now; hoisting it to once per image
-//! is the next increment.
+//! phase that needs the full graph. The model is built once per image and kept with it.
 
 use std::collections::BTreeSet;
 
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction};
+use iced_x86::FlowControl;
 
-use super::identity::enclosing_function;
+use super::identity::{PROLOGUE_REACH, enclosing_function};
+use super::sweep::{Resync, Sweep};
 use super::types::ImageInput;
-use super::{bitness, read_region};
+
+// Code decoded per task.
+const PART: usize = 1 << 17;
 
 /// One decode-verified direct call: the call site and the function entry it targets, both image RVAs.
 #[derive(Clone, Copy)]
@@ -44,43 +46,31 @@ impl AnalysisModel {
     /// malformed image cannot spin.
     #[must_use]
     pub(super) fn build(img: &ImageInput) -> Self {
-        let bits = bitness(img.arch);
         let in_code = |abs: usize| {
             img.code_regions
                 .iter()
                 .any(|r| abs >= r.base && abs < r.base + r.size)
         };
         let mut edges: Vec<CallEdge> = Vec::new();
-        let mut instr = Instruction::default();
-        for region in &img.code_regions {
-            let bytes = read_region(img.source, region.base, region.size);
-            let mut dec = Decoder::with_ip(bits, &bytes, region.base as u64, DecoderOptions::NONE);
-            while dec.can_decode() {
-                dec.decode_out(&mut instr);
-                // iced yields a one-byte invalid instruction on undecodable input and advances past it,
-                // resynchronising the stream; skip it and keep sweeping.
-                if instr.is_invalid() {
-                    continue;
-                }
+        for (base, code) in img.code() {
+            let sweep = Sweep::new(code, *base, img.arch, Resync::Decoder);
+            let parts = sweep.split(PART, |out: &mut Vec<CallEdge>, _, instr| {
                 if instr.flow_control() == FlowControl::Call && instr.len() == 5 {
                     let target = instr.near_branch_target() as usize;
                     if in_code(target) {
-                        let site = instr.ip() as usize;
-                        debug_assert!(site >= img.base && target >= img.base);
-                        edges.push(CallEdge {
-                            site: site - img.base,
+                        out.push(CallEdge {
+                            site: instr.ip() as usize - img.base,
                             target: target - img.base,
                         });
                     }
                 }
-            }
+            });
+            edges.extend(parts.into_iter().flatten());
         }
-        let entries: Vec<usize> = edges
-            .iter()
-            .map(|e| e.target)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        edges.sort_by_key(|e| e.site);
+        let mut entries: Vec<usize> = edges.iter().map(|e| e.target).collect();
+        entries.sort_unstable();
+        entries.dedup();
         Self { edges, entries }
     }
 
@@ -94,6 +84,19 @@ impl AnalysisModel {
     /// a function (ascending rva) is its call-site rank.
     pub(super) fn call_sites(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.edges.iter().map(|e| (e.site, e.target))
+    }
+
+    /// The targets of the call sites whose enclosing function is `entry`, in site order.
+    pub(super) fn calls_from(&self, img: &ImageInput, entry: usize) -> impl Iterator<Item = usize> {
+        // A site is attributed to a prologue at most this far before it, and the sites are in order.
+        let from = self.edges.partition_point(|e| e.site < entry);
+        let to = self
+            .edges
+            .partition_point(|e| e.site <= entry + PROLOGUE_REACH);
+        self.edges[from..to]
+            .iter()
+            .filter(move |e| enclosing_function(img, e.site) == entry)
+            .map(|e| e.target)
     }
 
     /// The enclosing functions of every decode-verified call site that targets `target_rva`, ascending
@@ -129,6 +132,7 @@ mod tests {
             packed: false,
             pack_reasons: Vec::new(),
             reloc: None,
+            index: Default::default(),
         }
     }
 

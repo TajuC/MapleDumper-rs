@@ -1,6 +1,10 @@
-use crate::fileimage::RelocLookup;
+use crate::fileimage::{FileImage, PackReport, RelocLookup};
 use crate::memory::{MemorySource, Region};
 use crate::pattern::Arch;
+
+use rayon::prelude::*;
+
+use super::index::ImageIndex;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Grade {
@@ -223,9 +227,52 @@ pub struct ImageInput<'a> {
     pub packed: bool,
     pub pack_reasons: Vec<String>,
     pub reloc: Option<&'a dyn RelocLookup>,
+    /// Facts derived from the fields above, filled in as they are needed. Start with the default.
+    pub index: ImageIndex<'a>,
 }
 
-impl ImageInput<'_> {
+impl<'a> ImageInput<'a> {
+    /// `file` as its headers describe it, neither judged for packing nor hashed to tell identical builds
+    /// apart. That is all inspecting it or searching it for a signature takes.
+    #[must_use]
+    pub fn of_file(label: String, file: &'a FileImage) -> Self {
+        Self {
+            label,
+            source: file,
+            base: file.base(),
+            size: file.size(),
+            code_regions: file.code_regions(),
+            regions: file.regions(),
+            import: file.import_range(),
+            arch: file.arch(),
+            code_hash: 0,
+            packed: false,
+            pack_reasons: Vec::new(),
+            reloc: Some(file),
+            index: ImageIndex::default(),
+        }
+    }
+
+    /// The builds to generate a signature for, with what [`FileImage::pack_report`] made of each. Hashing
+    /// a build reads all of its code, so they are prepared side by side.
+    #[must_use]
+    pub fn clients(
+        files: &'a [FileImage],
+        labels: Vec<String>,
+        packing: Vec<PackReport>,
+    ) -> Vec<Self> {
+        files
+            .par_iter()
+            .zip(labels)
+            .zip(packing)
+            .map(|((file, label), report)| Self {
+                code_hash: file.code_hash(),
+                packed: report.likely_packed,
+                pack_reasons: report.reasons,
+                ..Self::of_file(label, file)
+            })
+            .collect()
+    }
     pub(super) fn classify(&self, abs: usize) -> TargetKind {
         let in_region = |rs: &[Region]| rs.iter().any(|r| abs >= r.base && abs < r.base + r.size);
         if in_region(&self.code_regions) {

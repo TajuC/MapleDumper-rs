@@ -23,9 +23,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::constants::{ConstantAnchor, make_constant_anchor, resolve_constant_anchor};
-use super::identity::{enclosing_function, make_string_anchor, resolve_string_anchor};
+use rayon::prelude::*;
+
+use super::constants::{
+    ConstantAnchor, function_constants, make_constant_anchor, resolve_constant_anchor,
+};
+use super::identity::{
+    anchor_strings, enclosing_function, make_string_anchor, resolve_string_anchor,
+};
 use super::imports::{ImportAnchor, make_import_anchor, resolve_import_anchor};
+use super::lookup::{constant_uses, prime_strings};
 use super::model::AnalysisModel;
 use super::types::ImageInput;
 use crate::domain::StringAnchor;
@@ -40,47 +47,99 @@ const MIN_SUPPORT: usize = 2;
 /// (in call-site rva order, the call-site rank) and the set of functions that call it. Built from the
 /// decode-verified call edges of an [`AnalysisModel`] by mapping each call site to its enclosing function.
 pub(super) struct CallGraph {
-    callees: BTreeMap<usize, Vec<usize>>,
-    callers: BTreeMap<usize, BTreeSet<usize>>,
+    // Every function that appears as a caller or a callee, ascending. The lists refer to them by index.
+    functions: Vec<usize>,
+    // One entry per call, so a function called twice is listed twice.
+    callees: Adjacency,
+    // Each function listed once, ascending.
+    called: Adjacency,
+    callers: Adjacency,
+}
+
+/// One list of function indices per function, stored back to back.
+struct Adjacency {
+    starts: Vec<u32>,
+    items: Vec<u32>,
+}
+
+impl Adjacency {
+    // `pairs` as `(owner, item)`, ordered by owner.
+    fn new(owners: usize, pairs: impl Iterator<Item = (u32, u32)>) -> Self {
+        let mut starts = vec![0u32; owners + 1];
+        let mut items = Vec::new();
+        for (owner, item) in pairs {
+            starts[owner as usize + 1] += 1;
+            items.push(item);
+        }
+        for i in 1..starts.len() {
+            starts[i] += starts[i - 1];
+        }
+        Self { starts, items }
+    }
+
+    // Empty for an index past the last owner, which stands for a function outside the graph.
+    fn of(&self, owner: u32) -> &[u32] {
+        match self.starts.get(owner as usize..owner as usize + 2) {
+            Some(&[from, to]) => &self.items[from as usize..to as usize],
+            _ => &[],
+        }
+    }
 }
 
 impl CallGraph {
     #[must_use]
     pub(super) fn build(img: &ImageInput, model: &AnalysisModel) -> Self {
-        // (caller function, call-site rva, callee function) for every decode-verified edge.
-        let mut raw: Vec<(usize, usize, usize)> = model
-            .call_sites()
-            .map(|(site, callee)| (enclosing_function(img, site), site, callee))
+        // Attributing hundreds of thousands of call sites is worth finding every prologue first.
+        img.prologues();
+        let sites: Vec<(usize, usize)> = model.call_sites().collect();
+        Self::from_calls(
+            sites
+                .into_par_iter()
+                .map(|(site, callee)| (enclosing_function(img, site), site, callee))
+                .collect(),
+        )
+    }
+
+    /// Build the graph from `(caller function, call-site rva, callee function)` edges.
+    fn from_calls(mut calls: Vec<(usize, usize, usize)>) -> Self {
+        // A self-recursive edge carries no cross-function relational information and would let a
+        // function vote for itself; drop it.
+        calls.retain(|(caller, _, callee)| caller != callee);
+        calls.par_sort_unstable();
+        let mut functions: Vec<usize> = calls.iter().flat_map(|&(a, _, b)| [a, b]).collect();
+        functions.par_sort_unstable();
+        functions.dedup();
+        let index = |f: usize| functions.partition_point(|&known| known < f) as u32;
+        let edges: Vec<(u32, u32)> = calls
+            .par_iter()
+            .map(|&(caller, _, callee)| (index(caller), index(callee)))
             .collect();
-        raw.sort_unstable();
-        let mut callees: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        let mut callers: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-        for (caller, _site, callee) in raw {
-            // A self-recursive edge carries no cross-function relational information and would let a
-            // function vote for itself; drop it.
-            if caller == callee {
-                continue;
-            }
-            callees.entry(caller).or_default().push(callee);
-            callers.entry(callee).or_default().insert(caller);
+        let mut inverse: Vec<(u32, u32)> = edges.iter().map(|&(a, b)| (b, a)).collect();
+        inverse.par_sort_unstable();
+        inverse.dedup();
+        let mut distinct = edges.clone();
+        distinct.par_sort_unstable();
+        distinct.dedup();
+        Self {
+            callees: Adjacency::new(functions.len(), edges.into_iter()),
+            called: Adjacency::new(functions.len(), distinct.into_iter()),
+            callers: Adjacency::new(functions.len(), inverse.into_iter()),
+            functions,
         }
-        Self { callees, callers }
     }
 
-    fn callees_of(&self, f: usize) -> &[usize] {
-        self.callees.get(&f).map_or(&[], Vec::as_slice)
+    fn index_of(&self, f: usize) -> Option<u32> {
+        self.functions.binary_search(&f).ok().map(|i| i as u32)
     }
 
-    fn callers_of(&self, f: usize) -> impl Iterator<Item = usize> + '_ {
-        self.callers.get(&f).into_iter().flatten().copied()
-    }
-
-    /// Every function that appears in the graph (as a caller or a callee), ascending and de-duplicated.
-    fn functions(&self) -> Vec<usize> {
-        let mut s: BTreeSet<usize> = BTreeSet::new();
-        s.extend(self.callees.keys().copied());
-        s.extend(self.callers.keys().copied());
-        s.into_iter().collect()
+    fn neighbours_of(&self, f: usize) -> impl Iterator<Item = usize> + '_ {
+        let index = self.index_of(f);
+        let callers = index.map_or(&[][..], |i| self.callers.of(i));
+        let callees = index.map_or(&[][..], |i| self.callees.of(i));
+        callers
+            .iter()
+            .chain(callees)
+            .map(|&i| self.functions[i as usize])
     }
 
     /// The functions within `depth` call-graph hops of `target`, both directions, capped at `cap`. The
@@ -95,14 +154,9 @@ impl CallGraph {
             }
             let mut next = Vec::new();
             for &f in &frontier {
-                for c in self.callers_of(f) {
-                    if seen.insert(c) {
-                        next.push(c);
-                    }
-                }
-                for &d in self.callees_of(f) {
-                    if seen.insert(d) {
-                        next.push(d);
+                for neighbour in self.neighbours_of(f) {
+                    if seen.insert(neighbour) {
+                        next.push(neighbour);
                     }
                 }
             }
@@ -110,84 +164,118 @@ impl CallGraph {
         }
         seen.into_iter().take(cap).collect()
     }
+}
 
-    /// How many of `f`'s graph neighbours (callers and callees, counted once each) are already matched.
-    fn matched_neighbours(&self, f: usize, m: &BTreeMap<usize, usize>) -> usize {
-        let mut seen: BTreeSet<usize> = BTreeSet::new();
-        for c in self.callers_of(f) {
-            if m.contains_key(&c) {
-                seen.insert(c);
+/// A partial 1:1 mapping from the functions of one graph to those of another, by index. Seeds may name
+/// functions that are in neither graph; they get indices past the graph's own, and no neighbours.
+struct Matches {
+    images: Vec<Option<u32>>,
+}
+
+impl Matches {
+    fn get(&self, f: u32) -> Option<u32> {
+        self.images[f as usize]
+    }
+
+    /// Whether at least [`MIN_SUPPORT`] distinct callers and callees of `f` are matched.
+    fn supported(&self, f: u32, graph: &CallGraph) -> bool {
+        let mut seen = [None; MIN_SUPPORT];
+        let mut count = 0;
+        for &n in graph.callers.of(f).iter().chain(graph.callees.of(f)) {
+            if self.get(n).is_some() && !seen[..count].contains(&Some(n)) {
+                seen[count] = Some(n);
+                count += 1;
+                if count == MIN_SUPPORT {
+                    return true;
+                }
             }
         }
-        for &d in self.callees_of(f) {
-            if m.contains_key(&d) {
-                seen.insert(d);
-            }
-        }
-        seen.len()
+        false
     }
 }
+
+/// The functions of `gb` that one matched neighbour of a function speaks for, ascending, and how many
+/// votes it has.
+type Voter<'g> = (&'g [u32], usize);
 
 /// The consensus candidate in graph `gb` for function `t` of graph `ga`, given the correspondence `m`
-/// (`ga` -> `gb`): the function each of `t`'s already-matched neighbours points at, in the matching
-/// direction. Returns `(candidate, support, runner_up_support)` where support is the number of distinct
-/// matched neighbours of `t` that are graph-adjacent to the candidate in `gb`. `None` when `t` has no
-/// matched neighbour at all. Pure: no image access, so it is unit-tested on hand-built graphs.
+/// (`ga` -> `gb`): the function that `t`'s already-matched neighbours point at, in the matching
+/// direction. `None` unless one candidate has more votes than every other and at least [`MIN_SUPPORT`] of
+/// them, so ambiguity declines. Pure: no image access, so it is unit-tested on hand-built graphs.
 ///
 /// A matched caller `c -> m[c]` votes for every callee of `m[c]` in `gb` (the image of `t` is one of them,
-/// since `c` calls `t`); a matched callee `d -> m[d]` votes for every caller of `m[d]`. Each neighbour is
-/// counted once per candidate (a neighbour that calls the candidate twice still votes once), so support
-/// is the count of *independent* corroborating neighbours, and the true image is the candidate every
-/// matched neighbour agrees on.
-fn consensus(
-    t: usize,
-    ga: &CallGraph,
-    gb: &CallGraph,
-    m: &BTreeMap<usize, usize>,
-) -> Option<(usize, usize, usize)> {
-    let mut support: BTreeMap<usize, usize> = BTreeMap::new();
-    // Each matched neighbour votes once per distinct candidate it is graph-adjacent to (a neighbour that
-    // calls the same candidate twice still counts once), so support is the count of independent neighbours.
-    let vote = |candidates: BTreeSet<usize>, support: &mut BTreeMap<usize, usize>| {
-        for g in candidates {
-            *support.entry(g).or_default() += 1;
-        }
-    };
-    for c in ga.callers_of(t) {
-        if let Some(&cb) = m.get(&c) {
-            vote(gb.callees_of(cb).iter().copied().collect(), &mut support);
+/// since `c` calls `t`); a matched callee `d -> m[d]` votes for every caller of `m[d]`, once for each time
+/// `t` calls it. The true image is the candidate every matched neighbour agrees on.
+fn consensus(t: u32, ga: &CallGraph, gb: &CallGraph, m: &Matches) -> Option<u32> {
+    let callers = ga.callers.of(t).iter().filter_map(|&c| m.get(c));
+    let mut voters: Vec<Voter> = callers.map(|cb| (gb.called.of(cb), 1)).collect();
+    let mut calls: Vec<u32> = ga.callees.of(t).iter().filter_map(|&d| m.get(d)).collect();
+    calls.sort_unstable();
+    voters.extend(
+        calls
+            .chunk_by(|a, b| a == b)
+            .map(|same| (gb.callers.of(same[0]), same.len())),
+    );
+    voters.sort_unstable_by_key(|(candidates, _)| candidates.len());
+    let ((fewest, _), others) = voters.split_first()?;
+
+    // Nothing can have more votes than a candidate every neighbour points at, so one of those wins and
+    // two of them tie. This settles nearly every function, and quickly even where its neighbours are
+    // helpers with tens of thousands of callers.
+    let mut unanimous = fewest.iter().copied().filter(|g| {
+        others
+            .iter()
+            .all(|(candidates, _)| candidates.binary_search(g).is_ok())
+    });
+    if let Some(g) = unanimous.next() {
+        let votes: usize = voters.iter().map(|(_, votes)| votes).sum();
+        return (unanimous.next().is_none() && votes >= MIN_SUPPORT).then_some(g);
+    }
+    let mut ballots: Vec<(u32, usize)> = voters
+        .iter()
+        .flat_map(|&(candidates, votes)| candidates.iter().map(move |&g| (g, votes)))
+        .collect();
+    ballots.sort_unstable();
+    let (mut best, mut most, mut runner_up) = (None, 0, 0);
+    for same in ballots.chunk_by(|a, b| a.0 == b.0) {
+        let votes = same.iter().map(|(_, votes)| votes).sum();
+        if votes > most {
+            (best, most, runner_up) = (Some(same[0].0), votes, most);
+        } else {
+            runner_up = runner_up.max(votes);
         }
     }
-    for &d in ga.callees_of(t) {
-        if let Some(&db) = m.get(&d) {
-            vote(gb.callers_of(db).collect(), &mut support);
-        }
-    }
-    if support.is_empty() {
-        return None;
-    }
-    // Most support wins; ties broken by lowest rva so the choice is deterministic (and a real tie is
-    // rejected by the strict-margin gate in `align`, never silently resolved here).
-    let mut ranked: Vec<(usize, usize)> = support.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let (best_g, best_s) = ranked[0];
-    let runner = ranked.get(1).map_or(0, |&(_, s)| s);
-    Some((best_g, best_s, runner))
+    best.filter(|_| most >= MIN_SUPPORT && most > runner_up)
 }
 
-/// Whether `t -> g` is mutual-best: the consensus for `g` back in `ga` (across the inverse correspondence
-/// `m_inv`) is `t`, with the same support floor and a strict margin. A one-directional coincidence (g is
-/// t's best, but t is not g's best) fails this and is not committed.
-fn mutual_best(
-    t: usize,
-    g: usize,
-    ga: &CallGraph,
-    gb: &CallGraph,
-    m_inv: &BTreeMap<usize, usize>,
-) -> bool {
-    match consensus(g, gb, ga, m_inv) {
-        Some((back, sup, run)) => back == t && sup >= MIN_SUPPORT && sup > run,
-        None => false,
+/// The consensus of each function of one graph, kept from round to round. It depends only on which of the
+/// function's neighbours are matched, so only the neighbours of new matches have to be asked again.
+struct Verdicts {
+    candidates: Vec<Option<u32>>,
+    stale: Vec<bool>,
+}
+
+impl Verdicts {
+    fn new(functions: usize) -> Self {
+        Self {
+            candidates: vec![None; functions],
+            stale: vec![true; functions],
+        }
+    }
+
+    /// Bring the verdicts on `wanted` up to date, `ask` being the consensus.
+    fn refresh(&mut self, mut wanted: Vec<u32>, ask: impl Fn(u32) -> Option<u32> + Sync) {
+        wanted.retain(|&f| std::mem::take(&mut self.stale[f as usize]));
+        let answers: Vec<Option<u32>> = wanted.par_iter().map(|&f| ask(f)).collect();
+        for (f, answer) in wanted.into_iter().zip(answers) {
+            self.candidates[f as usize] = answer;
+        }
+    }
+
+    fn matched(&mut self, f: u32, graph: &CallGraph) {
+        for &n in graph.callers.of(f).iter().chain(graph.called.of(f)) {
+            self.stale[n as usize] = true;
+        }
     }
 }
 
@@ -202,48 +290,77 @@ pub(super) fn align(
     gb: &CallGraph,
     seeds: &[(usize, usize)],
 ) -> BTreeMap<usize, usize> {
-    let mut m: BTreeMap<usize, usize> = seeds.iter().copied().collect();
-    let mut m_inv: BTreeMap<usize, usize> = seeds.iter().map(|&(a, b)| (b, a)).collect();
-    let functions = ga.functions();
+    let (mut names_a, mut names_b) = (ga.functions.clone(), gb.functions.clone());
+    let name = |graph: &CallGraph, names: &mut Vec<usize>, f: usize| {
+        graph.index_of(f).unwrap_or_else(|| {
+            let known = graph.functions.len();
+            let outside = names[known..].iter().position(|&n| n == f);
+            (known
+                + outside.unwrap_or_else(|| {
+                    names.push(f);
+                    names.len() - known - 1
+                })) as u32
+        })
+    };
+    let pairs: Vec<(u32, u32)> = seeds
+        .iter()
+        .map(|&(a, b)| (name(ga, &mut names_a, a), name(gb, &mut names_b, b)))
+        .collect();
+    let mut m = Matches {
+        images: vec![None; names_a.len()],
+    };
+    let mut m_inv = Matches {
+        images: vec![None; names_b.len()],
+    };
+    for &(a, b) in &pairs {
+        m.images[a as usize] = Some(b);
+        m_inv.images[b as usize] = Some(a);
+    }
+    let (count_a, count_b) = (ga.functions.len() as u32, gb.functions.len());
+    let mut forward = Verdicts::new(ga.functions.len());
+    let mut backward = Verdicts::new(count_b);
     loop {
         // Propose every confident new match this round, then commit the conflict-free ones together, so a
         // candidate two different functions both want is taken by neither (ambiguity declines).
-        let mut proposals: Vec<(usize, usize)> = Vec::new();
-        for &t in &functions {
-            if m.contains_key(&t) || ga.matched_neighbours(t, &m) < MIN_SUPPORT {
-                continue;
-            }
-            let Some((g, sup, run)) = consensus(t, ga, gb, &m) else {
-                continue;
-            };
-            if sup >= MIN_SUPPORT
-                && sup > run
-                && !m_inv.contains_key(&g)
-                && mutual_best(t, g, ga, gb, &m_inv)
-            {
-                proposals.push((t, g));
-            }
-        }
-        if proposals.is_empty() {
-            break;
-        }
-        let mut g_claims: BTreeMap<usize, usize> = BTreeMap::new();
+        let open: Vec<u32> = (0..count_a)
+            .into_par_iter()
+            .filter(|&t| m.get(t).is_none() && m.supported(t, ga))
+            .collect();
+        forward.refresh(open.clone(), |t| consensus(t, ga, gb, &m));
+        let mut proposals: Vec<(u32, u32)> = open
+            .into_iter()
+            .filter_map(|t| Some((t, forward.candidates[t as usize]?)))
+            .filter(|&(_, g)| m_inv.get(g).is_none())
+            .collect();
+        // A match has to be mutual: the candidate's own consensus back in `ga`, across the inverse
+        // correspondence, must be the function it was proposed for. A one-directional coincidence is not
+        // committed.
+        let named = proposals.iter().map(|&(_, g)| g).collect();
+        backward.refresh(named, |g| consensus(g, gb, ga, &m_inv));
+        proposals.retain(|&(t, g)| backward.candidates[g as usize] == Some(t));
+        let mut claims: BTreeMap<u32, usize> = BTreeMap::new();
         for &(_, g) in &proposals {
-            *g_claims.entry(g).or_default() += 1;
+            *claims.entry(g).or_default() += 1;
         }
-        let mut committed = 0usize;
+        let mut committed = false;
         for (t, g) in proposals {
-            if g_claims[&g] == 1 && !m.contains_key(&t) && !m_inv.contains_key(&g) {
-                m.insert(t, g);
-                m_inv.insert(g, t);
-                committed += 1;
+            if claims[&g] == 1 {
+                m.images[t as usize] = Some(g);
+                m_inv.images[g as usize] = Some(t);
+                forward.matched(t, ga);
+                backward.matched(g, gb);
+                committed = true;
             }
         }
-        if committed == 0 {
+        if !committed {
             break;
         }
     }
-    m
+    names_a
+        .iter()
+        .zip(&m.images)
+        .filter_map(|(&a, image)| Some((a, names_b[(*image)? as usize])))
+        .collect()
 }
 
 /// Make the certain-seed string anchors among `candidates` (function entries in build `a`): a candidate
@@ -256,6 +373,7 @@ pub(super) fn anchor_candidates(
     a: &ImageInput,
     candidates: &[usize],
 ) -> Vec<(usize, StringAnchor)> {
+    prime_anchors(a, candidates);
     candidates
         .iter()
         .filter_map(|&fa| {
@@ -275,6 +393,13 @@ pub(super) fn resolve_seeds(
     b: &ImageInput,
     anchors: &[(usize, StringAnchor)],
 ) -> Vec<(usize, usize)> {
+    let texts = |sa: &StringAnchor| [Some(sa.text.clone()), sa.also.clone()];
+    let texts: Vec<String> = anchors
+        .iter()
+        .flat_map(|(_, sa)| texts(sa))
+        .flatten()
+        .collect();
+    prime_strings(b, texts.iter().map(String::as_str));
     anchors
         .iter()
         .filter_map(|(fa, sa)| resolve_string_anchor(b, sa).map(|fb| (*fa, fb)))
@@ -307,6 +432,21 @@ impl SeedAnchor {
     }
 }
 
+/// Look up everything the string and constant anchors of `candidates` depend on in one go, so that making
+/// them one by one finds the answers waiting.
+pub(super) fn prime_anchors(a: &ImageInput, candidates: &[usize]) {
+    let strings: Vec<Vec<String>> = candidates
+        .par_iter()
+        .map(|&fa| anchor_strings(a, fa))
+        .collect();
+    prime_strings(a, strings.iter().flatten().map(String::as_str));
+    let constants: Vec<Vec<u64>> = candidates
+        .par_iter()
+        .map(|&fa| function_constants(a, fa).into_iter().collect())
+        .collect();
+    constant_uses(a, &constants.concat());
+}
+
 /// Make the densified seed anchors among `candidates` in build `a`: each candidate's string, import, and
 /// constant anchor that pins exactly it in `a`. Kept in priority order (every string first, then imports,
 /// then constants) so the per-build combine in [`resolve_seed_anchors`] keeps the most precise seed when two
@@ -314,6 +454,7 @@ impl SeedAnchor {
 #[must_use]
 pub(super) fn densified_anchors(a: &ImageInput, candidates: &[usize]) -> Vec<(usize, SeedAnchor)> {
     let mut out: Vec<(usize, SeedAnchor)> = Vec::new();
+    prime_anchors(a, candidates);
     for &fa in candidates {
         if let Some(sa) = make_string_anchor(a, fa)
             && resolve_string_anchor(a, &sa) == Some(fa)
@@ -348,6 +489,24 @@ pub(super) fn resolve_seed_anchors(
     b: &ImageInput,
     anchors: &[(usize, SeedAnchor)],
 ) -> Vec<(usize, usize)> {
+    prime_strings(
+        b,
+        anchors.iter().flat_map(|(_, anchor)| match anchor {
+            SeedAnchor::String(sa) => {
+                let texts = [Some(sa.text.as_str()), sa.also.as_deref()];
+                texts.into_iter().flatten().collect()
+            }
+            _ => Vec::new(),
+        }),
+    );
+    let values: Vec<u64> = anchors
+        .iter()
+        .filter_map(|(_, anchor)| match anchor {
+            SeedAnchor::Constant(ca) => Some(ca.value),
+            _ => None,
+        })
+        .collect();
+    constant_uses(b, &values);
     let mut map: BTreeMap<usize, usize> = BTreeMap::new();
     let mut used: BTreeSet<usize> = BTreeSet::new();
     for (fa, sa) in anchors {
@@ -371,16 +530,8 @@ mod tests {
     /// Build a [`CallGraph`] from explicit `(caller, callee)` edges, for testing the pure alignment over
     /// hand-drawn graphs without decoding an image.
     fn graph(edges: &[(usize, usize)]) -> CallGraph {
-        let mut callees: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        let mut callers: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-        for &(c, d) in edges {
-            if c == d {
-                continue;
-            }
-            callees.entry(c).or_default().push(d);
-            callers.entry(d).or_default().insert(c);
-        }
-        CallGraph { callees, callers }
+        let calls = edges.iter().enumerate();
+        CallGraph::from_calls(calls.map(|(site, &(c, d))| (c, site, d)).collect())
     }
 
     #[test]

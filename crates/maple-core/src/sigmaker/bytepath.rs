@@ -6,6 +6,7 @@
 //! decode types from the parent module via `use super::*`.
 
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct InstrMask {
     len: usize,
@@ -80,13 +81,6 @@ fn decode_masked(
     out
 }
 
-fn compile(bytes: &[u8], mask: &[bool]) -> Option<CompiledPattern> {
-    CompiledPattern::new(&Signature {
-        bytes: bytes.to_vec(),
-        mask: mask.to_vec(),
-    })
-}
-
 fn aob_of(bytes: &[u8], mask: &[bool]) -> String {
     Signature {
         bytes: bytes.to_vec(),
@@ -95,9 +89,260 @@ fn aob_of(bytes: &[u8], mask: &[bool]) -> String {
     .to_aob()
 }
 
-struct Located {
-    ref_idx: usize,
-    anchors: Vec<(usize, u64)>, // (image index, rva) for each required, located build
+/// A stretch of code to grow a signature from: every byte that could be in it, with the operand and
+/// relocated ones masked, and the lengths worth trying. A signature of length `n` is the first `n` bytes.
+pub(super) struct Window {
+    rva: u64,
+    suffix: Suffix,
+    anchor: Anchor,
+    bytes: Vec<u8>,
+    fixed: Vec<bool>,
+    operand: Vec<bool>,
+    // The relocations that could still patch a byte kept fixed, as (rva, type), in address order.
+    unsupported: Vec<(usize, u8)>,
+    // In the order they are tried.
+    lens: Vec<usize>,
+    // `None` when nothing in the window is fixed, so no length can be searched for.
+    pattern: Option<CompiledPattern>,
+}
+
+impl Window {
+    pub(super) fn new(
+        img: &ImageInput,
+        rva: u64,
+        suffix: Suffix,
+        anchor: Anchor,
+        seed_mask: Option<&[bool]>,
+        opts: &SigOptions,
+    ) -> Self {
+        let bytes = read_at(img.source, img.base, rva as usize, opts.max_len + 16);
+        let instrs = decode_masked(
+            &bytes,
+            img.arch,
+            img.base,
+            rva as usize,
+            img.reloc,
+            opts.max_len / 2 + 8,
+        );
+        let mut lens: Vec<usize> = seed_mask.iter().map(|m| m.len().min(bytes.len())).collect();
+        let mut fixed = vec![true; bytes.len()];
+        let mut operand = vec![false; bytes.len()];
+        let mut end = 0;
+        for im in &instrs {
+            fixed[end..end + im.len].copy_from_slice(&im.fixed);
+            operand[end..end + im.len].copy_from_slice(&im.operand);
+            end += im.len;
+            if end <= opts.max_len && !lens.contains(&end) {
+                lens.push(end);
+            }
+        }
+        for (f, keep) in fixed.iter_mut().zip(seed_mask.unwrap_or_default()) {
+            *f &= keep;
+        }
+        lens.retain(|&len| fixed[..len].contains(&true));
+        let pattern = CompiledPattern::new(&Signature {
+            bytes: bytes.clone(),
+            mask: fixed.clone(),
+        });
+        Self {
+            rva,
+            suffix,
+            anchor,
+            bytes,
+            fixed,
+            operand,
+            unsupported: instrs.iter().filter_map(|im| im.unsupported).collect(),
+            lens,
+            pattern,
+        }
+    }
+
+    fn prefix(&self, len: usize) -> Option<CompiledPattern> {
+        CompiledPattern::new(&Signature {
+            bytes: self.bytes[..len].to_vec(),
+            mask: self.fixed[..len].to_vec(),
+        })
+    }
+
+    fn unsupported_within(&self, len: usize) -> Option<(usize, u8)> {
+        self.unsupported
+            .iter()
+            .copied()
+            .find(|(rva, _)| rva.saturating_sub(self.rva as usize) < len)
+    }
+
+    /// The fixed bytes in the first `len`, and how many of them are opcode rather than operand bytes.
+    fn count_fixed(&self, len: usize) -> (usize, usize) {
+        let kept = self.fixed[..len].iter().zip(&self.operand);
+        kept.filter(|(fixed, _)| **fixed)
+            .fold((0, 0), |(n, meaningful), (_, &operand)| {
+                (n + 1, meaningful + usize::from(!operand))
+            })
+    }
+}
+
+/// How far a window's prefix keeps matching in one build: at its longest match, and at the runner-up.
+/// Prefixes are nested, so a longer one matches at a subset of the places a shorter one does, and these
+/// two lengths settle uniqueness for every length at once.
+#[derive(Clone, Copy, Default)]
+struct Reach {
+    best: usize,
+    rva: u64,
+    second: usize,
+}
+
+impl Reach {
+    fn add(&mut self, len: usize, rva: u64) {
+        if len > self.best {
+            *self = Self {
+                best: len,
+                rva,
+                second: self.best,
+            };
+        } else {
+            self.second = self.second.max(len);
+        }
+    }
+
+    /// This together with what was found after it.
+    fn merge(self, later: &Self) -> Self {
+        if later.best > self.best {
+            Self {
+                second: later.second.max(self.best),
+                ..*later
+            }
+        } else {
+            Self {
+                second: self.second.max(later.best),
+                ..self
+            }
+        }
+    }
+
+    /// Where the prefix of length `len` matches, if that is exactly one place.
+    fn unique(&self, len: usize) -> Option<u64> {
+        (self.second < len && len <= self.best).then_some(self.rva)
+    }
+}
+
+/// For each window that has any, its lengths in ascending order up to the one to start searching from:
+/// the shortest that a look at the code of `img` suggests is rare.
+fn starting_lengths(img: &ImageInput, windows: &[Window]) -> Vec<(usize, Vec<usize>)> {
+    const EXPECTED: f32 = 256.0;
+    const SAMPLED: usize = 2;
+    let stats = img.code_stats();
+    let code_len: usize = img.code().iter().map(|(_, bytes)| bytes.len()).sum();
+    let mut starts: Vec<(usize, &CompiledPattern, Vec<usize>, usize)> = windows
+        .iter()
+        .enumerate()
+        .filter_map(|(w, window)| {
+            let pattern = window.pattern.as_ref()?;
+            let mut lens = window.lens.clone();
+            lens.sort_unstable();
+            let start = lens
+                .iter()
+                .position(|&len| stats.rate(pattern, 0, len) * code_len as f32 <= EXPECTED)
+                .unwrap_or(lens.len().checked_sub(1)?);
+            Some((w, pattern, lens, start))
+        })
+        .collect();
+    // That estimate chains byte pairs together and misses longer idioms, such as the prologue every
+    // function with an exception frame shares. Seeing how far the sample really matches does not.
+    let prefixes: Vec<Option<CompiledPattern>> = starts
+        .iter()
+        .map(|(w, _, lens, start)| windows[*w].prefix(lens[*start]))
+        .collect();
+    let index = ScannerIndex::build_for(
+        prefixes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| Some((i, p.as_ref()?))),
+        stats,
+    );
+    let mut matched: Vec<Vec<usize>> = vec![Vec::new(); starts.len()];
+    for stretch in img.code_sample() {
+        index.scan(stretch, stretch.len(), |i, at| {
+            matched[i].push(starts[i].1.matched_prefix(stretch, at));
+        });
+    }
+    for ((_, _, lens, start), matched) in starts.iter_mut().zip(matched) {
+        while *start + 1 < lens.len()
+            && matched.iter().filter(|&&len| len >= lens[*start]).count() > SAMPLED
+        {
+            *start += 1;
+        }
+        lens.truncate(*start + 1);
+    }
+    starts
+        .into_iter()
+        .map(|(w, _, lens, _)| (w, lens))
+        .collect()
+}
+
+/// The reach of every window in every image, as `[image][window]`.
+///
+/// A search has to start from some prefix, and finds every place that matches at least that much. Too
+/// short a prefix matches all over the code, so [`starting_lengths`] picks one expected to match rarely.
+/// If a build has two matches or more, its runner-up is among them and every shorter prefix is ruled out
+/// with it. Only when no build has a second match could a shorter prefix still be unique in all of them,
+/// and then the search is repeated from further down.
+fn reaches(images: &[&ImageInput], windows: &[Window]) -> Vec<Vec<Reach>> {
+    let mut out = vec![vec![Reach::default(); windows.len()]; images.len()];
+    let Some(first) = images.first() else {
+        return out;
+    };
+    let stats = first.code_stats();
+    // Each window with the lengths that could still turn out to be unique, ascending. The last one is
+    // searched for next.
+    let mut pending = starting_lengths(first, windows);
+    let overlap = windows.iter().map(|w| w.bytes.len()).max().unwrap_or(0);
+    while !pending.is_empty() {
+        let prefixes: Vec<CompiledPattern> = pending
+            .iter()
+            .map(|(w, lens)| {
+                let len = lens[lens.len() - 1];
+                windows[*w]
+                    .prefix(len)
+                    .expect("only lengths with a fixed byte are kept")
+            })
+            .collect();
+        let index = ScannerIndex::build_for(prefixes.iter().enumerate(), stats);
+        for (img, reach) in images.iter().zip(&mut out) {
+            // How often each window matched over the length of its longest signature. Twice means that none
+            // of them can be unique, and there is no point in looking for more.
+            let complete: Vec<AtomicUsize> = pending.iter().map(|_| AtomicUsize::new(0)).collect();
+            let hopeless = |i: usize| complete[i].load(Ordering::Relaxed) > 1;
+            let parts = img.scan_code(overlap, |rva, bytes, accept| {
+                let mut found = vec![Reach::default(); pending.len()];
+                if (0..pending.len()).all(hopeless) {
+                    return found;
+                }
+                index.scan(bytes, accept, |i, start| {
+                    if hopeless(i) {
+                        return;
+                    }
+                    let window = &windows[pending[i].0];
+                    let pattern = window.pattern.as_ref();
+                    let len = pattern.map_or(0, |p| p.matched_prefix(bytes, start));
+                    if window.lens.iter().all(|&longest| len >= longest) {
+                        complete[i].fetch_add(1, Ordering::Relaxed);
+                    }
+                    found[i].add(len, (rva + start) as u64);
+                });
+                found
+            });
+            for (i, (w, _)) in pending.iter().enumerate() {
+                let found = parts.iter().map(|part| &part[i]);
+                reach[*w] = found.fold(Reach::default(), Reach::merge);
+            }
+        }
+        pending.retain_mut(|(w, lens)| {
+            let settled = lens.len() == 1 || out.iter().any(|reach| reach[*w].second > 0);
+            lens.truncate(lens.len() / 2);
+            !settled
+        });
+    }
+    out
 }
 
 pub(super) fn mem_target(instr: &Instruction, arch: Arch) -> Option<usize> {
@@ -148,112 +393,54 @@ fn resolve_anchor(anchor: Anchor, img: &ImageInput, site: usize) -> Option<usize
 /// `None` if no operand-masked window up to `opts.max_len` is unique (a function whose bytes recur, or
 /// an unreadable site).
 pub(super) fn single_build_aob(img: &ImageInput, rva: usize, opts: &SigOptions) -> Option<String> {
-    let cache = CodeCache::build(img);
-    let max_instrs = opts.max_len / 2 + 8;
-    let window = read_at(img.source, img.base, rva, opts.max_len + 16);
-    if window.is_empty() {
-        return None;
-    }
-    let instrs = decode_masked(&window, img.arch, img.base, rva, img.reloc, max_instrs);
+    single_build_aobs(img, &[rva], opts).pop().flatten()
+}
 
-    let mut acc = 0usize;
-    let mut lens: Vec<usize> = Vec::new();
-    for im in &instrs {
-        acc += im.len;
-        if acc > opts.max_len || acc > window.len() {
-            break;
-        }
-        lens.push(acc);
-    }
-
-    for &len in &lens {
-        let mut fixed = vec![true; len];
-        let mut operand = vec![false; len];
-        let mut pos = 0usize;
-        for im in &instrs {
-            if pos >= len {
-                break;
-            }
-            for k in 0..im.len {
-                if pos + k < len {
-                    fixed[pos + k] = im.fixed[k];
-                    operand[pos + k] = im.operand[k];
-                }
-            }
-            pos += im.len;
-        }
-        let fixed_n = fixed.iter().filter(|&&f| f).count();
-        let meaningful = (0..len).filter(|&k| fixed[k] && !operand[k]).count();
-        if fixed_n < opts.min_fixed
-            || meaningful == 0
-            || (fixed_n as f64 / len as f64) < opts.min_fixed_ratio
-        {
-            continue;
-        }
-        let Some(pat) = compile(&window[..len], &fixed) else {
-            continue;
-        };
-        if cache.locate(&pat).0 == 1 {
-            return Some(aob_of(&window[..len], &fixed));
-        }
-    }
-    None
+/// [`single_build_aob`] for several addresses of one build, found in a single pass over its code.
+pub(super) fn single_build_aobs(
+    img: &ImageInput,
+    rvas: &[usize],
+    opts: &SigOptions,
+) -> Vec<Option<String>> {
+    let windows: Vec<Window> = rvas
+        .iter()
+        .map(|&rva| Window::new(img, rva as u64, Suffix::None, Anchor::Direct, None, opts))
+        .collect();
+    let reach = reaches(&[img], &windows).pop().unwrap_or_default();
+    windows
+        .iter()
+        .zip(reach)
+        .map(|(window, reach)| {
+            let len = window.lens.iter().copied().find(|&len| {
+                let (fixed, meaningful) = window.count_fixed(len);
+                fixed >= opts.min_fixed
+                    && meaningful > 0
+                    && fixed as f64 / len as f64 >= opts.min_fixed_ratio
+                    && reach.unique(len).is_some()
+            })?;
+            Some(aob_of(&window.bytes[..len], &window.fixed[..len]))
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
 fn finalize(
     images: &[ImageInput],
-    caches: &[(usize, CodeCache)],
-    located: &Located,
-    ref_bytes: &[u8],
-    base_fixed: &[bool],
-    operand: &[bool],
-    suffix: Suffix,
-    anchor: Anchor,
-    unsupported: Option<(usize, u8)>,
+    anchors: &[(usize, u64)],
+    window: &Window,
+    len: usize,
     any_packed: bool,
     opts: &SigOptions,
-    diags_in: &[Diag],
-) -> Option<SigCandidate> {
-    let len = ref_bytes.len();
-    let mut bytes = ref_bytes.to_vec();
-    let mut fixed = base_fixed.to_vec();
-    let cache_of = |idx: usize| {
-        &caches
-            .iter()
-            .find(|(i, _)| *i == idx)
-            .expect("a required image index always has a built code cache")
-            .1
-    };
-
-    for &(idx, rva) in &located.anchors {
-        if idx == located.ref_idx {
-            continue;
-        }
-        let other = read_at(images[idx].source, images[idx].base, rva as usize, len);
-        for k in 0..len {
-            if fixed[k] && other.get(k) != Some(&bytes[k]) {
-                fixed[k] = false;
-            }
-        }
-    }
-
-    let fixed_n = fixed.iter().filter(|&&f| f).count();
+) -> SigCandidate {
+    // The window matched every build on all of these bytes, so none has to be given up.
+    let (bytes, fixed) = (&window.bytes[..len], &window.fixed[..len]);
+    let anchor = window.anchor;
+    let (fixed_n, meaningful) = window.count_fixed(len);
     let wild_n = len - fixed_n;
-    let ratio = if len == 0 {
-        0.0
-    } else {
-        fixed_n as f64 / len as f64
-    };
-    let meaningful = (0..len)
-        .filter(|&k| fixed[k] && !operand.get(k).copied().unwrap_or(false))
-        .count();
-
-    let pat = compile(&bytes, &fixed)?;
+    let ratio = fixed_n as f64 / len as f64;
     let is_anchor = !matches!(anchor, Anchor::Direct);
     let mut per_version = Vec::new();
-    let mut unique_all = true;
-    let mut anchor_diags: Vec<Diag> = Vec::new();
+    let mut diags: Vec<Diag> = Vec::new();
     let mut all_code = true;
     let mut any_unresolved = false;
     let mut kinds: Vec<TargetKind> = Vec::new();
@@ -261,16 +448,12 @@ fn finalize(
     // fingerprint similarity can be filled in after the per-build pass.
     let mut idents: Vec<FnIdentity> = Vec::new();
     let mut ident_pv: Vec<usize> = Vec::new();
-    for &(idx, _) in &located.anchors {
+    for &(idx, rva) in anchors {
         let img = &images[idx];
-        let (count, rva) = cache_of(idx).locate(&pat);
-        if count != 1 {
-            unique_all = false;
-        }
         let mut resolved_target_rva = None;
         let mut target_kind = None;
-        if is_anchor && let Some(site) = rva {
-            match resolve_anchor(anchor, img, site as usize) {
+        if is_anchor {
+            match resolve_anchor(anchor, img, rva as usize) {
                 Some(target_abs) => {
                     match crate::domain::checked_rva(target_abs, img.base, img.size) {
                         Ok(rva_u64) => {
@@ -285,7 +468,7 @@ fn finalize(
                             } else {
                                 all_code = false;
                                 if matches!(anchor, Anchor::Branch) {
-                                    anchor_diags.push(Diag::TargetNotCode {
+                                    diags.push(Diag::TargetNotCode {
                                         label: img.label.clone(),
                                         rva: target_rva,
                                     });
@@ -296,7 +479,7 @@ fn finalize(
                             // the target resolved outside the image; treat it as unresolvable rather
                             // than recording a bounded numeric RVA that could look like a valid target.
                             any_unresolved = true;
-                            anchor_diags.push(Diag::UnresolvableTarget {
+                            diags.push(Diag::UnresolvableTarget {
                                 label: img.label.clone(),
                             });
                         }
@@ -304,7 +487,7 @@ fn finalize(
                 }
                 None => {
                     any_unresolved = true;
-                    anchor_diags.push(Diag::UnresolvableTarget {
+                    diags.push(Diag::UnresolvableTarget {
                         label: img.label.clone(),
                     });
                 }
@@ -312,17 +495,13 @@ fn finalize(
         }
         per_version.push(PerVersion {
             label: img.label.clone(),
-            match_rva: rva,
+            match_rva: Some(rva),
             resolved_target_rva,
             target_kind,
             fingerprint_similarity: None,
             // The byte path's own `aob` already matches every build, so no per-build AOB is needed.
             aob: None,
         });
-    }
-
-    if !unique_all {
-        return None; // not unique here; the caller will grow the window
     }
 
     // Fill in each code target's callee similarity to the first build's, as per-build evidence.
@@ -332,8 +511,6 @@ fn finalize(
         }
     }
 
-    let mut diags: Vec<Diag> = diags_in.to_vec();
-    diags.extend(anchor_diags);
     let mut gated = false;
     if fixed_n < opts.min_fixed {
         diags.push(Diag::TooFewFixedBytes { fixed: fixed_n });
@@ -347,6 +524,7 @@ fn finalize(
         diags.push(Diag::NoOpcodeBytes);
         gated = true;
     }
+    let unsupported = window.unsupported_within(len);
     if let Some((rva, reloc_type)) = unsupported {
         // An unsupported relocation could still patch a byte we kept fixed, so reject it rather
         // than ship a signature that breaks at load time.
@@ -376,15 +554,7 @@ fn finalize(
         Anchor::Ptr { rip: false } => scoring::AnchorKind::AbsPtr,
     };
     let fixed_bytes: Vec<u8> = (0..len).filter(|&k| fixed[k]).map(|k| bytes[k]).collect();
-    let operand_masked = (0..len)
-        .filter(|&k| operand.get(k).copied().unwrap_or(false) && !fixed[k])
-        .count();
-    let initial_fixed = base_fixed.iter().filter(|&&f| f).count();
-    let byte_survival = if initial_fixed == 0 {
-        1.0
-    } else {
-        fixed_n as f64 / initial_fixed as f64
-    };
+    let operand_masked = (0..len).filter(|&k| window.operand[k] && !fixed[k]).count();
     let ev = scoring::Evidence {
         anchor: anchor_kind,
         is_anchor,
@@ -400,19 +570,17 @@ fn finalize(
         len,
         meaningful,
         operand_masked,
-        builds: located.anchors.len(),
+        builds: anchors.len(),
         ref_ident: idents.first(),
-        byte_survival,
+        byte_survival: 1.0,
     };
     let (scores, reasons) = scoring::score(&ev);
     let grade = scoring::grade_from(scores.final_score, gated, any_packed);
     let score = scores.final_score;
 
-    let aob = aob_of(&bytes, &fixed);
-    bytes.truncate(len);
-    Some(SigCandidate {
-        aob,
-        suffix,
+    SigCandidate {
+        aob: aob_of(bytes, fixed),
+        suffix: window.suffix,
         grade,
         score,
         bytes_len: len,
@@ -427,215 +595,269 @@ fn finalize(
         per_version,
         diags,
         relocation: None,
-    })
-}
-
-pub(super) fn ptr_sites(
-    image_base: usize,
-    ref_cache: &CodeCache,
-    target_abs: usize,
-    arch: Arch,
-    cap: usize,
-) -> Vec<(u64, bool)> {
-    let bits = bitness(arch);
-    let mut sites = Vec::new();
-    let mut instr = Instruction::default();
-    for (rbase, bytes) in &ref_cache.regions {
-        let mut decoder = Decoder::with_ip(bits, bytes, *rbase as u64, DecoderOptions::NONE);
-        while decoder.can_decode() {
-            decoder.decode_out(&mut instr);
-            if instr.is_invalid() {
-                continue;
-            }
-            if mem_target(&instr, arch) == Some(target_abs) {
-                let rip = instr.is_ip_rel_memory_operand();
-                sites.push(((instr.ip() as usize - image_base) as u64, rip));
-                if sites.len() >= cap {
-                    return sites;
-                }
-            }
-        }
     }
-    sites
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn candidate_at(
+/// Grow each window into a signature that is unique in every required build. For each window: the first
+/// acceptable candidate, and the ones that were unique but failed a hard gate on the way.
+pub(super) fn candidates(
     images: &[ImageInput],
-    caches: &[(usize, CodeCache)],
     required: &[usize],
-    ref_idx: usize,
-    site_rva: u64,
-    suffix: Suffix,
-    seed_mask: Option<&[bool]>,
-    anchor: Anchor,
+    windows: &[Window],
     any_packed: bool,
     opts: &SigOptions,
-) -> (Option<SigCandidate>, Vec<SigCandidate>) {
-    let arch = images[ref_idx].arch;
-    let cache_of = |idx: usize| {
-        &caches
-            .iter()
-            .find(|(i, _)| *i == idx)
-            .expect("a required image index always has a built code cache")
-            .1
-    };
-    let max_instrs = opts.max_len / 2 + 8;
-    let ref_img = &images[ref_idx];
-    let window = read_at(
-        ref_img.source,
-        ref_img.base,
-        site_rva as usize,
-        opts.max_len + 16,
-    );
-    let instrs = decode_masked(
-        &window,
-        arch,
-        ref_img.base,
-        site_rva as usize,
-        ref_img.reloc,
-        max_instrs,
-    );
-
-    let mut try_lens: Vec<usize> = Vec::new();
-    if let Some(sm) = seed_mask {
-        try_lens.push(sm.len().min(window.len()));
-    }
-    let mut acc = 0;
-    for im in &instrs {
-        acc += im.len;
-        if acc > opts.max_len {
-            break;
-        }
-        if !try_lens.contains(&acc) {
-            try_lens.push(acc);
-        }
-    }
-
-    let mut rejected: Vec<SigCandidate> = Vec::new();
-    for &len in &try_lens {
-        if len == 0 || len > window.len() {
-            continue;
-        }
-        let mut fixed = vec![true; len];
-        let mut operand = vec![false; len];
-        let mut unsupported: Option<(usize, u8)> = None;
-        let mut pos = 0;
-        for im in &instrs {
-            if pos >= len {
-                break;
-            }
-            for k in 0..im.len {
-                if pos + k < len {
-                    fixed[pos + k] = im.fixed[k];
-                    operand[pos + k] = im.operand[k];
+) -> Vec<(Option<SigCandidate>, Vec<SigCandidate>)> {
+    let builds: Vec<&ImageInput> = required.iter().map(|&idx| &images[idx]).collect();
+    let reach = reaches(&builds, windows);
+    windows
+        .par_iter()
+        .enumerate()
+        .map(|(w, window)| {
+            let mut rejected = Vec::new();
+            for &len in &window.lens {
+                let located: Option<Vec<(usize, u64)>> = required
+                    .iter()
+                    .zip(&reach)
+                    .map(|(&idx, reach)| Some((idx, reach[w].unique(len)?)))
+                    .collect();
+                let Some(anchors) = located else { continue };
+                let cand = finalize(images, &anchors, window, len, any_packed, opts);
+                if cand.grade != Grade::F {
+                    return (Some(cand), rejected);
                 }
-            }
-            if unsupported.is_none()
-                && let Some((rva, t)) = im.unsupported
-                && rva.saturating_sub(site_rva as usize) < len
-            {
-                unsupported = Some((rva, t));
-            }
-            pos += im.len;
-        }
-        if let Some(sm) = seed_mask {
-            for k in 0..len.min(sm.len()) {
-                if !sm[k] {
-                    fixed[k] = false;
-                }
-            }
-        }
-
-        let Some(pat) = compile(&window[..len], &fixed) else {
-            continue;
-        };
-        let mut anchors = Vec::new();
-        let mut all_unique = true;
-        let mut diags_loc: Vec<Diag> = Vec::new();
-        for &idx in required {
-            let (count, rva) = cache_of(idx).locate(&pat);
-            match (count, rva) {
-                (1, Some(r)) => anchors.push((idx, r)),
-                (0, _) => {
-                    all_unique = false;
-                    diags_loc.push(Diag::MissingInImage {
-                        label: images[idx].label.clone(),
-                    });
-                }
-                (n, _) => {
-                    all_unique = false;
-                    diags_loc.push(Diag::AmbiguousInImage {
-                        label: images[idx].label.clone(),
-                        count: n,
-                    });
-                }
-            }
-        }
-        if !all_unique {
-            continue;
-        }
-        let located = Located { ref_idx, anchors };
-        if let Some(cand) = finalize(
-            images,
-            caches,
-            &located,
-            &window[..len],
-            &fixed,
-            &operand,
-            suffix,
-            anchor,
-            unsupported,
-            any_packed,
-            opts,
-            &diags_loc,
-        ) {
-            if cand.grade == Grade::F {
                 rejected.push(cand);
-            } else {
-                return (Some(cand), rejected);
             }
-        }
-    }
-    (None, rejected)
+            (None, rejected)
+        })
+        .collect()
 }
 
-// Disassemble linearly so an E8/E9 inside another instruction's operand is never mistaken for a
-// branch. Accept only a real 5-byte CALL/JMP whose rel32 resolves to target_abs.
-pub(super) fn branch_sites(
-    image_base: usize,
-    ref_cache: &CodeCache,
-    target_abs: usize,
-    arch: Arch,
-    want_call: bool,
-    cap: usize,
-) -> Vec<u64> {
-    let bits = bitness(arch);
-    let target = target_abs as u64;
-    let mut sites: Vec<u64> = Vec::new();
-    let mut instr = Instruction::default();
-    for (rbase, bytes) in &ref_cache.regions {
-        let mut decoder = Decoder::with_ip(bits, bytes, *rbase as u64, DecoderOptions::NONE);
-        while decoder.can_decode() {
-            decoder.decode_out(&mut instr);
-            if instr.is_invalid() {
-                continue;
+/// The code that refers to one address, by kind, as site RVAs in ascending order.
+#[derive(Default)]
+pub(super) struct Sites {
+    pub calls: Vec<u64>,
+    pub jumps: Vec<u64>,
+    /// Memory operands naming the address, and whether they do so RIP-relatively.
+    pub pointers: Vec<(u64, bool)>,
+}
+
+/// Find up to `cap` sites of each kind that refer to `target`. Only instructions the linear sweep of the
+/// region arrives at count, so an E8/E9 inside another instruction's operand is never taken for a branch.
+pub(super) fn reference_sites(img: &ImageInput, target: usize, cap: usize) -> Sites {
+    // A 16-bit address operand could name a target this low, and is not encoded in the four bytes
+    // searched for below. No real image maps code there.
+    if target <= usize::from(u16::MAX) {
+        return swept_sites(img, target, cap);
+    }
+    let rip_relative = matches!(img.arch, Arch::X64);
+    // An instruction's displacement may be followed by up to four bytes of immediate.
+    let slack = if rip_relative { 4 } else { 0 };
+    let absolute = u32::try_from(target)
+        .ok()
+        .filter(|_| !rip_relative)
+        .and_then(|abs| CompiledPattern::literal(&abs.to_le_bytes()));
+    // Offsets of four bytes that would refer to the target if they are an operand at all, and whether
+    // they would do it by distance.
+    let parts = img.scan_code(3, |rva, bytes, accept| {
+        let mut found: Vec<(usize, bool)> = Vec::new();
+        let distance = target as i64 - (img.base + rva) as i64;
+        displacements_to(bytes, distance, slack, |at, _| {
+            if at < accept {
+                found.push((rva + at, true));
             }
-            let kind_ok = if want_call {
-                instr.flow_control() == FlowControl::Call
-            } else {
-                instr.flow_control() == FlowControl::UnconditionalBranch
-            };
-            if instr.len() == 5 && kind_ok && instr.near_branch_target() == target {
-                let off = instr.ip() as usize - rbase;
-                if decode_rel_target(&bytes[off..], instr.ip() as usize) == Some(target_abs) {
-                    sites.push(((instr.ip() as usize) - image_base) as u64);
-                    if sites.len() >= cap {
-                        return sites;
-                    }
+        });
+        if let Some(pat) = &absolute {
+            each_match(bytes, pat, 0, |at| {
+                if at < accept {
+                    found.push((rva + at, false));
                 }
+                ControlFlow::Continue(())
+            });
+            found.sort_unstable();
+        }
+        found
+    });
+    let mut sites = Sites::default();
+    for (operand, by_distance) in parts.into_iter().flatten() {
+        let abs = img.base + operand;
+        let Some((base, code)) = img
+            .code()
+            .iter()
+            .find(|(base, bytes)| (*base..base + bytes.len()).contains(&abs))
+        else {
+            continue;
+        };
+        // The byte before a distance says what it belongs to: a branch opcode, or a ModRM byte in its
+        // RIP-relative form.
+        let before = (abs - base).checked_sub(1).map(|i| code[i]);
+        let full = match before {
+            Some(0xE8) if by_distance => sites.calls.len() >= cap,
+            Some(0xE9) if by_distance => sites.jumps.len() >= cap,
+            Some(b) if by_distance && !(rip_relative && b & 0xC7 == 0x05) => true,
+            Some(_) => sites.pointers.len() >= cap,
+            None => true,
+        };
+        if full {
+            continue;
+        }
+        let sweep = Sweep::new(code, *base, img.arch, Resync::Decoder);
+        let (at, instr) = sweep.instruction_over(abs - base);
+        sites.add((base + at - img.base) as u64, &instr, target, img.arch, cap);
+    }
+    sites
+}
+
+/// The same sites by sweeping all of the code.
+fn swept_sites(img: &ImageInput, target: usize, cap: usize) -> Sites {
+    let mut sites = Sites::default();
+    for (base, code) in img.code() {
+        let sweep = Sweep::new(code, *base, img.arch, Resync::Decoder);
+        for part in sweep.split(1 << 16, |out: &mut Vec<(usize, Instruction)>, at, instr| {
+            if instr.near_branch_target() == target as u64
+                || mem_target(instr, img.arch) == Some(target)
+            {
+                out.push((at, *instr));
+            }
+        }) {
+            for (at, instr) in part {
+                sites.add((base + at - img.base) as u64, &instr, target, img.arch, cap);
             }
         }
     }
     sites
+}
+
+impl Sites {
+    // File the instruction at `rva` under what it does with `target`, if it refers to it at all. Accept
+    // only a real 5-byte CALL/JMP as a branch.
+    fn add(&mut self, rva: u64, instr: &Instruction, target: usize, arch: Arch, cap: usize) {
+        if instr.is_invalid() {
+            return;
+        }
+        if instr.len() == 5 && instr.near_branch_target() == target as u64 {
+            let kind = match instr.flow_control() {
+                FlowControl::Call => &mut self.calls,
+                FlowControl::UnconditionalBranch => &mut self.jumps,
+                _ => return,
+            };
+            if kind.len() < cap && kind.last() != Some(&rva) {
+                kind.push(rva);
+            }
+        } else if mem_target(instr, arch) == Some(target) {
+            let site = (rva, instr.is_ip_rel_memory_operand());
+            if self.pointers.len() < cap && self.pointers.last() != Some(&site) {
+                self.pointers.push(site);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::{BufferSource, Region};
+    use crate::scanner::find_all;
+
+    const BASE: usize = 0x40_0000;
+
+    fn image(source: &BufferSource) -> ImageInput<'_> {
+        let region = Region {
+            base: BASE,
+            size: source.data().len(),
+        };
+        ImageInput {
+            label: String::new(),
+            source,
+            base: BASE,
+            size: region.size,
+            code_regions: vec![region],
+            regions: vec![region],
+            import: None,
+            arch: Arch::X86,
+            code_hash: 0,
+            packed: false,
+            pack_reasons: Vec::new(),
+            reloc: None,
+            index: Default::default(),
+        }
+    }
+
+    // Two builds put together from the same motifs with some noise in between, so that a window matches
+    // nowhere else, for a while in some places, or over its full length in many.
+    #[test]
+    fn a_length_is_unique_exactly_when_counting_its_matches_says_so() {
+        let mut rng = 0x5A17_C0DE_1234_9876u64;
+        let mut random = move |n: usize| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 16) as usize % n
+        };
+        let motifs: Vec<Vec<u8>> = (0..40)
+            .map(|k| (0..8 + k).map(|_| random(6) as u8 * 0x29).collect())
+            .collect();
+        let builds: [BufferSource; 2] = std::array::from_fn(|_| {
+            let mut code = Vec::new();
+            while code.len() < 600_000 {
+                // The first few motifs are everywhere, the last ones rare.
+                let motif = &motifs[random(motifs.len()).min(random(motifs.len()))];
+                code.extend_from_slice(motif);
+                code.extend((0..random(3)).map(|_| random(256) as u8));
+            }
+            BufferSource::new(BASE, code)
+        });
+        let images = builds.each_ref().map(image);
+        let code = builds[0].data();
+        let windows: Vec<Window> = (0..60)
+            .map(|k| {
+                let rva = random(code.len() - 64);
+                let len = 6 + random(58);
+                // One of them cannot be told apart from the padding between functions.
+                let bytes = if k == 0 {
+                    motifs[0].repeat(8)[..len].to_vec()
+                } else {
+                    code[rva..rva + len].to_vec()
+                };
+                let mut fixed: Vec<bool> = (0..len).map(|_| random(4) != 0).collect();
+                fixed[0] = true;
+                Window {
+                    rva: rva as u64,
+                    suffix: Suffix::None,
+                    anchor: Anchor::Direct,
+                    pattern: CompiledPattern::new(&Signature {
+                        bytes: bytes.clone(),
+                        mask: fixed.clone(),
+                    }),
+                    operand: vec![false; len],
+                    unsupported: Vec::new(),
+                    lens: (3..=len).filter(|_| random(3) == 0).chain([len]).collect(),
+                    bytes,
+                    fixed,
+                }
+            })
+            .collect();
+
+        let mut unique = 0;
+        for images in [&images[..1], &images[..]] {
+            let images: Vec<&ImageInput> = images.iter().collect();
+            let reach = reaches(&images, &windows);
+            for (w, window) in windows.iter().enumerate() {
+                for &len in &window.lens {
+                    let prefix = window.prefix(len).unwrap();
+                    let counted: Option<Vec<u64>> = builds[..images.len()]
+                        .iter()
+                        .map(|build| match find_all(build.data(), &prefix)[..] {
+                            [only] => Some(only as u64),
+                            _ => None,
+                        })
+                        .collect();
+                    let reached: Option<Vec<u64>> =
+                        reach.iter().map(|reach| reach[w].unique(len)).collect();
+                    assert_eq!(reached, counted, "window {w}, {len} of {:?}", window.lens);
+                    unique += usize::from(counted.is_some());
+                }
+            }
+        }
+        assert!(unique > 50, "{unique}");
+    }
 }

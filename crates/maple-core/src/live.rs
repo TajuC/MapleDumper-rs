@@ -161,6 +161,7 @@ fn find_string_anchors<S: MemorySource + Sync>(
             packed: false,
             pack_reasons: Vec::new(),
             reloc: None,
+            index: Default::default(),
         };
         apply_string_anchors(result, &img, patterns);
     }
@@ -205,6 +206,7 @@ mod tests {
             packed: false,
             pack_reasons: Vec::new(),
             reloc: None,
+            index: Default::default(),
         };
         let patterns = parse_patterns("Stat = @string=MapleStory", Arch::X86);
         let regions = [Region { base, size: 0x200 }];
@@ -268,6 +270,7 @@ mod tests {
             packed: false,
             pack_reasons: Vec::new(),
             reloc: None,
+            index: Default::default(),
         };
         apply_string_anchors(&mut reference, &img, &patterns);
 

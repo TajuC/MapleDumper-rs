@@ -6,6 +6,7 @@ use crate::pattern::Signature;
 use std::ops::ControlFlow;
 
 mod index;
+pub(crate) mod refs;
 
 pub use index::{CodeStats, ScannerIndex};
 
@@ -107,9 +108,29 @@ impl CompiledPattern {
         })
     }
 
+    /// Compile a literal byte string, every byte significant. `None` when it is empty.
+    #[must_use]
+    pub(crate) fn literal(bytes: &[u8]) -> Option<Self> {
+        Self::new(&Signature {
+            bytes: bytes.to_vec(),
+            mask: vec![true; bytes.len()],
+        })
+    }
+
     /// The byte at `at` when it is significant; `None` for a wildcard or past the end.
     fn fixed(&self, at: usize) -> Option<u8> {
         (self.mask.get(at) == Some(&true)).then(|| self.bytes[at])
+    }
+
+    /// How many leading bytes match at `start`, up to the first mismatch or the end of either side.
+    #[must_use]
+    pub(crate) fn matched_prefix(&self, haystack: &[u8], start: usize) -> usize {
+        self.bytes
+            .iter()
+            .zip(&self.mask)
+            .zip(&haystack[start..])
+            .take_while(|&((byte, &significant), found)| !significant || found == byte)
+            .count()
     }
 
     #[must_use]

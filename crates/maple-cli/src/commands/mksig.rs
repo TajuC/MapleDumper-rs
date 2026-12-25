@@ -104,23 +104,8 @@ pub(crate) fn cmd_mksig(m: MksigArgs) -> Result<ExitKind, CliError> {
         }
     }
 
-    let mut inputs = Vec::with_capacity(images.len());
-    for (k, img) in images.iter().enumerate() {
-        inputs.push(ImageInput {
-            label: file_label(&clients[k]),
-            source: img,
-            base: img.base(),
-            size: img.size(),
-            code_regions: img.code_regions(),
-            regions: img.regions(),
-            import: img.import_range(),
-            arch: img.arch(),
-            code_hash: img.code_hash(),
-            packed: reports[k].likely_packed,
-            pack_reasons: reports[k].reasons.clone(),
-            reloc: Some(img),
-        });
-    }
+    let labels = clients.iter().map(|p| file_label(p)).collect();
+    let inputs = ImageInput::clients(&images, labels, reports);
 
     let spec = if let Some(aob) = sig {
         TargetSpec::Aob(aob)
@@ -178,21 +163,8 @@ pub(crate) fn cmd_mksig(m: MksigArgs) -> Result<ExitKind, CliError> {
                 .collect::<Result<_, _>>()?;
             let neg_inputs: Vec<ImageInput> = neg_images
                 .iter()
-                .enumerate()
-                .map(|(k, img)| ImageInput {
-                    label: file_label(&neg_paths[k]),
-                    source: img,
-                    base: img.base(),
-                    size: img.size(),
-                    code_regions: img.code_regions(),
-                    regions: img.regions(),
-                    import: img.import_range(),
-                    arch: img.arch(),
-                    code_hash: img.code_hash(),
-                    packed: false,
-                    pack_reasons: Vec::new(),
-                    reloc: Some(img),
-                })
+                .zip(&neg_paths)
+                .map(|(img, p)| ImageInput::of_file(file_label(p), img))
                 .collect();
             negative_corpus_hits(&chosen.aob, &neg_inputs)
         }
