@@ -109,7 +109,8 @@
                   <span class="input-wrap">
                     <span class="input-dot"></span>
                     <input id="w-target" type="text" value="MapleStory.exe" spellcheck="false" />
-                    <span class="input-ico" data-icon="activity"></span>
+                    <span id="w-target-ico" class="input-ico" data-icon="activity"></span>
+                    <button id="w-target-pick" class="input-ico btn-ico" data-icon="folder" data-i18n-title="ws.pickClientTitle" title="Pick a client file" hidden></button>
                   </span>
                 </label>
                 <label class="field">
@@ -132,6 +133,7 @@
                 <button id="t-arch" class="toggle active" data-on="true"><span class="ico" data-icon="cpu"></span><span id="t-arch-label">64-bit</span></button>
                 <button id="t-wait" class="toggle active" data-on="true"><span class="check">✓</span><span data-i18n="ws.waitTarget">Wait for target</span></button>
                 <button id="t-class" class="toggle" data-on="false"><span class="check">✓</span><span data-i18n="ws.findByClass">Find by window class</span></button>
+                <button id="t-file" class="toggle" data-on="false"><span class="check">✓</span><span data-i18n="ws.scanFile">Scan a file</span></button>
                 <button id="t-code" class="toggle active" data-on="true"><span class="check">✓</span><span data-i18n="ws.codeOnly">Code regions only</span></button>
                 <label class="toggle timeout">
                   <span data-i18n="ws.timeout">Timeout</span>
@@ -350,6 +352,7 @@
                     <button class="tab active" data-umode="full" data-i18n="unpack.modeFull">Packed to clean</button>
                     <button class="tab" data-umode="clean" data-i18n="unpack.modeClean">Clean a dump</button>
                   </div>
+                  <button id="unpack-stop" class="btn btn-soft" disabled><span class="ico" data-icon="square"></span><span data-i18n="ws.stop">Stop</span></button>
                   <button id="unpack-run" class="btn btn-primary" disabled><span class="ico" data-icon="play"></span><span data-i18n="unpack.run">Unpack</span></button>
                 </div>
               </div>

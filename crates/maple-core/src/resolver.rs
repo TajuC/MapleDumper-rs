@@ -1,6 +1,7 @@
+use crate::domain::ByteAnchor;
 use crate::memory::MemorySource;
 use crate::pattern::Arch;
-use iced_x86::{Decoder, DecoderOptions, Instruction, OpKind, Register};
+use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -372,25 +373,30 @@ pub enum ResolveFail {
 
 /// Everything a resolution observed: the value it produced and the instruction-level facts behind it,
 /// for diagnostics and validation. `target` is set for address-producing ops; `value` for
-/// offset/immediate ops.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// offset/immediate ops. A loose pattern resolves every one of its matches but only one of them is ever
+/// shown, so these stay plain values; the `_name` methods spell them out for a trace.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ResolveDetail {
     pub instruction_offset: usize,
-    pub mnemonic: Option<String>,
+    pub mnemonic: Option<Mnemonic>,
     pub operand_index: Option<usize>,
-    pub operand_kind: Option<String>,
+    pub operand_kind: Option<OpKind>,
     pub raw: Option<i64>,
     pub target: Option<usize>,
     pub value: Option<u64>,
     pub is_address: bool,
 }
 
-fn mnemonic_str(instr: &Instruction) -> String {
-    format!("{:?}", instr.mnemonic()).to_lowercase()
-}
+impl ResolveDetail {
+    #[must_use]
+    pub fn mnemonic_name(&self) -> Option<String> {
+        self.mnemonic.map(|m| format!("{m:?}").to_lowercase())
+    }
 
-fn op_kind_str(kind: OpKind) -> String {
-    format!("{kind:?}").to_lowercase()
+    #[must_use]
+    pub fn operand_kind_name(&self) -> Option<String> {
+        self.operand_kind.map(|k| format!("{k:?}").to_lowercase())
+    }
 }
 
 // Decode the `n`-th valid instruction from the match (0-based), skipping bytes that fail to decode
@@ -485,9 +491,9 @@ fn first_target_detail(data: &[u8], ip: usize, arch: Arch) -> Result<ResolveDeta
         if let Some((target, op, kind, raw)) = mem_or_branch_target(&instr, arch) {
             return Ok(ResolveDetail {
                 instruction_offset: idx,
-                mnemonic: Some(mnemonic_str(&instr)),
+                mnemonic: Some(instr.mnemonic()),
                 operand_index: Some(op),
-                operand_kind: Some(op_kind_str(kind)),
+                operand_kind: Some(kind),
                 raw: Some(raw),
                 target: Some(target),
                 value: None,
@@ -532,59 +538,16 @@ pub fn resolve_op<S: MemorySource>(
             }
             let instr =
                 nth_instruction(data, ip, arch, *instruction_offset).ok_or(ResolveFail::Decode)?;
-            if let Some(oi) = operand_index
-                && !(*oi < instr.op_count() as usize
-                    && matches!(
-                        instr.op_kind(*oi as u32),
-                        OpKind::Memory
-                            | OpKind::NearBranch16
-                            | OpKind::NearBranch32
-                            | OpKind::NearBranch64
-                    ))
-            {
-                return Err(ResolveFail::WrongOperand);
-            }
-            let (target, op, kind, raw) =
-                mem_or_branch_target(&instr, arch).ok_or(ResolveFail::WrongOperand)?;
-            Ok(ResolveDetail {
-                instruction_offset: *instruction_offset,
-                mnemonic: Some(mnemonic_str(&instr)),
-                operand_index: Some(operand_index.unwrap_or(op)),
-                operand_kind: Some(op_kind_str(kind)),
-                raw: Some(raw),
-                target: Some(target),
-                value: None,
-                is_address: true,
-            })
+            pointer_detail(&instr, *instruction_offset, *operand_index, arch)
         }
         ResolveOp::ImmediateOperand {
             instruction_offset,
             operand_index,
         } => {
             if let Some(instr) = nth_instruction(data, ip, arch, *instruction_offset) {
-                let chosen = match operand_index {
-                    Some(oi) => (*oi < instr.op_count() as usize
-                        && is_immediate_kind(instr.op_kind(*oi as u32)))
-                    .then_some(*oi),
-                    None => (0..instr.op_count())
-                        .find(|&i| is_immediate_kind(instr.op_kind(i)))
-                        .map(|i| i as usize),
-                };
-                if let Some(oi) = chosen {
-                    let imm = instr.immediate(oi as u32);
-                    return Ok(ResolveDetail {
-                        instruction_offset: *instruction_offset,
-                        mnemonic: Some(mnemonic_str(&instr)),
-                        operand_index: Some(oi),
-                        operand_kind: Some(op_kind_str(instr.op_kind(oi as u32))),
-                        raw: Some(imm as i64),
-                        target: None,
-                        value: Some(imm),
-                        is_address: false,
-                    });
-                }
-                if operand_index.is_some() {
-                    return Err(ResolveFail::WrongOperand);
+                let detail = immediate_detail(&instr, *instruction_offset, *operand_index);
+                if detail.is_ok() || operand_index.is_some() {
+                    return detail;
                 }
             }
             // Fall back to the byte-scan extractor for the default case, so anything the legacy path
@@ -606,29 +569,9 @@ pub fn resolve_op<S: MemorySource>(
             operand_index,
         } => {
             if let Some(instr) = nth_instruction(data, ip, arch, *instruction_offset) {
-                let mem = match operand_index {
-                    Some(oi) => (*oi < instr.op_count() as usize
-                        && instr.op_kind(*oi as u32) == OpKind::Memory)
-                        .then_some(*oi),
-                    None => (0..instr.op_count())
-                        .find(|&i| instr.op_kind(i) == OpKind::Memory)
-                        .map(|i| i as usize),
-                };
-                if let Some(oi) = mem {
-                    let disp = instr.memory_displacement64();
-                    return Ok(ResolveDetail {
-                        instruction_offset: *instruction_offset,
-                        mnemonic: Some(mnemonic_str(&instr)),
-                        operand_index: Some(oi),
-                        operand_kind: Some("memory".to_string()),
-                        raw: Some(disp as i64),
-                        target: None,
-                        value: Some(disp),
-                        is_address: false,
-                    });
-                }
-                if operand_index.is_some() {
-                    return Err(ResolveFail::WrongOperand);
+                let detail = displacement_detail(&instr, *instruction_offset, *operand_index);
+                if detail.is_ok() || operand_index.is_some() {
+                    return detail;
                 }
             }
             if *instruction_offset == 0
@@ -646,6 +589,172 @@ pub fn resolve_op<S: MemorySource>(
         ResolveOp::NestedCall { instruction_offset } => {
             nested_call_detail(data, ip, arch, *instruction_offset, source)
         }
+    }
+}
+
+fn pointer_detail(
+    instr: &Instruction,
+    n: usize,
+    operand_index: Option<usize>,
+    arch: Arch,
+) -> Result<ResolveDetail, ResolveFail> {
+    if let Some(oi) = operand_index
+        && !(oi < instr.op_count() as usize
+            && matches!(
+                instr.op_kind(oi as u32),
+                OpKind::Memory | OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+            ))
+    {
+        return Err(ResolveFail::WrongOperand);
+    }
+    let (target, op, kind, raw) =
+        mem_or_branch_target(instr, arch).ok_or(ResolveFail::WrongOperand)?;
+    Ok(ResolveDetail {
+        instruction_offset: n,
+        mnemonic: Some(instr.mnemonic()),
+        operand_index: Some(operand_index.unwrap_or(op)),
+        operand_kind: Some(kind),
+        raw: Some(raw),
+        target: Some(target),
+        value: None,
+        is_address: true,
+    })
+}
+
+fn immediate_detail(
+    instr: &Instruction,
+    n: usize,
+    operand_index: Option<usize>,
+) -> Result<ResolveDetail, ResolveFail> {
+    let chosen = match operand_index {
+        Some(oi) => (oi < instr.op_count() as usize && is_immediate_kind(instr.op_kind(oi as u32)))
+            .then_some(oi),
+        None => (0..instr.op_count())
+            .find(|&i| is_immediate_kind(instr.op_kind(i)))
+            .map(|i| i as usize),
+    };
+    let oi = chosen.ok_or(ResolveFail::WrongOperand)?;
+    let imm = instr.immediate(oi as u32);
+    Ok(ResolveDetail {
+        instruction_offset: n,
+        mnemonic: Some(instr.mnemonic()),
+        operand_index: Some(oi),
+        operand_kind: Some(instr.op_kind(oi as u32)),
+        raw: Some(imm as i64),
+        target: None,
+        value: Some(imm),
+        is_address: false,
+    })
+}
+
+fn displacement_detail(
+    instr: &Instruction,
+    n: usize,
+    operand_index: Option<usize>,
+) -> Result<ResolveDetail, ResolveFail> {
+    let mem = match operand_index {
+        Some(oi) => (oi < instr.op_count() as usize && instr.op_kind(oi as u32) == OpKind::Memory)
+            .then_some(oi),
+        None => (0..instr.op_count())
+            .find(|&i| instr.op_kind(i) == OpKind::Memory)
+            .map(|i| i as usize),
+    };
+    let oi = mem.ok_or(ResolveFail::WrongOperand)?;
+    let disp = instr.memory_displacement64();
+    Ok(ResolveDetail {
+        instruction_offset: n,
+        mnemonic: Some(instr.mnemonic()),
+        operand_index: Some(oi),
+        operand_kind: Some(OpKind::Memory),
+        raw: Some(disp as i64),
+        target: None,
+        value: Some(disp),
+        is_address: false,
+    })
+}
+
+const ANCHOR_WINDOW: usize = 32;
+
+// The bytes at `ip`, taken from the match window when it holds a full instruction there and read
+// from the source otherwise, so an anchor near the end of a scan chunk still decodes.
+fn anchored_window<S: MemorySource>(
+    data: Option<&[u8]>,
+    ip: usize,
+    source: &S,
+    buf: &mut [u8; ANCHOR_WINDOW],
+) -> Result<usize, ResolveFail> {
+    if let Some(d) = data
+        && d.len() >= 16
+    {
+        let n = d.len().min(ANCHOR_WINDOW);
+        buf[..n].copy_from_slice(&d[..n]);
+        return Ok(n);
+    }
+    match source.read_into(ip, buf) {
+        Ok(n) if n > 0 => Ok(n),
+        _ => Err(ResolveFail::PartialRead),
+    }
+}
+
+fn decode_one(data: &[u8], ip: usize, arch: Arch) -> Result<Instruction, ResolveFail> {
+    let mut decoder = Decoder::with_ip(bitness(arch), data, ip as u64, DecoderOptions::NONE);
+    let instr = decoder.decode();
+    if instr.is_invalid() {
+        Err(ResolveFail::Decode)
+    } else {
+        Ok(instr)
+    }
+}
+
+/// Resolve the instruction at a fixed byte position in the match (`@at`), optionally one hop into
+/// the callee of the `call`/`jmp` found there (`@callee`). Unlike [`resolve_op`] this never scans
+/// ahead for a different instruction: the anchored one either fits the resolver kind or the
+/// pattern fails, so a shifted build cannot quietly yield a neighbouring operand.
+///
+/// # Errors
+/// Returns a [`ResolveFail`] when the anchored instruction cannot be read, decoded, or followed, or
+/// does not carry the operand the resolver kind needs.
+pub fn resolve_anchored<S: MemorySource>(
+    spec: ResolverSpec,
+    operand_index: Option<usize>,
+    anchor: ByteAnchor,
+    data: &[u8],
+    ip: usize,
+    arch: Arch,
+    source: &S,
+) -> Result<ResolveDetail, ResolveFail> {
+    let mut buf = [0u8; ANCHOR_WINDOW];
+    let mut ip = ip.checked_add(anchor.offset).ok_or(ResolveFail::Decode)?;
+    let mut len = anchored_window(data.get(anchor.offset..), ip, source, &mut buf)?;
+    if let Some(inner) = anchor.callee {
+        let branch = decode_one(&buf[..len], ip, arch)?;
+        if !matches!(
+            branch.op0_kind(),
+            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+        ) {
+            return Err(ResolveFail::WrongMnemonic);
+        }
+        ip = (branch.near_branch_target() as usize)
+            .checked_add(inner)
+            .ok_or(ResolveFail::Decode)?;
+        len = anchored_window(None, ip, source, &mut buf)?;
+    }
+    let window = &buf[..len];
+    if spec == ResolverSpec::MatchAddress {
+        return Ok(ResolveDetail {
+            target: Some(ip),
+            is_address: true,
+            ..Default::default()
+        });
+    }
+    if spec == ResolverSpec::NestedCall {
+        return nested_call_detail(window, ip, arch, 0, source);
+    }
+    let instr = decode_one(window, ip, arch)?;
+    match spec {
+        ResolverSpec::MemoryPointer => pointer_detail(&instr, 0, operand_index, arch),
+        ResolverSpec::Immediate => immediate_detail(&instr, 0, operand_index),
+        _ => displacement_detail(&instr, 0, operand_index),
     }
 }
 
@@ -672,9 +781,9 @@ fn branch_detail(
     let target = instr.near_branch_target() as usize;
     Ok(ResolveDetail {
         instruction_offset: n,
-        mnemonic: Some(mnemonic_str(&instr)),
+        mnemonic: Some(instr.mnemonic()),
         operand_index: Some(0),
-        operand_kind: Some(op_kind_str(instr.op0_kind())),
+        operand_kind: Some(instr.op0_kind()),
         raw: Some(target as i64),
         target: Some(target),
         value: None,
@@ -706,9 +815,9 @@ fn nested_call_detail<S: MemorySource>(
     let target = first_direct_call(&buf[..read], first, arch).unwrap_or(first);
     Ok(ResolveDetail {
         instruction_offset: n,
-        mnemonic: Some(mnemonic_str(&instr)),
+        mnemonic: Some(instr.mnemonic()),
         operand_index: Some(0),
-        operand_kind: Some(op_kind_str(instr.op0_kind())),
+        operand_kind: Some(instr.op0_kind()),
         raw: Some(first as i64),
         target: Some(target),
         value: None,
@@ -905,7 +1014,7 @@ mod tests {
         .unwrap();
         assert_eq!(d.target, Some(0x1105));
         assert!(d.is_address);
-        assert_eq!(d.mnemonic.as_deref(), Some("call"));
+        assert_eq!(d.mnemonic_name().as_deref(), Some("call"));
     }
 
     #[test]
@@ -949,7 +1058,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d.target, Some(0x1000 + 7 + 0x1234_5678));
-        assert_eq!(d.operand_kind.as_deref(), Some("memory"));
+        assert_eq!(d.operand_kind_name().as_deref(), Some("memory"));
     }
 
     #[test]

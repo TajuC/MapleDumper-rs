@@ -562,8 +562,7 @@ pub(super) fn graph_relocate(
         return None;
     }
     let entry = identity::enclosing_function(&images[ref_idx], ref_rva as usize);
-    let ref_model = model::AnalysisModel::build(&images[ref_idx]);
-    let ref_graph = graph::CallGraph::build(&images[ref_idx], &ref_model);
+    let ref_graph = images[ref_idx].call_graph();
     let candidates = ref_graph.neighbourhood(entry, GRAPH_DEPTH, GRAPH_CAP);
     // Make the densified seed anchors once in the reference (string, import, and constant 1:1 channels); each
     // build re-resolves and combines them. Densifying past string-only seeding is what bridges the v95 break,
@@ -588,13 +587,11 @@ pub(super) fn graph_relocate(
         let located = if idx == ref_idx {
             Some(entry)
         } else {
-            let b_model = model::AnalysisModel::build(&images[idx]);
-            let b_graph = graph::CallGraph::build(&images[idx], &b_model);
             let seeds = graph::resolve_seed_anchors(&images[idx], &anchors);
             if seeds.len() < 2 {
                 None
             } else {
-                graph::align(&ref_graph, &b_graph, &seeds)
+                graph::align(ref_graph, images[idx].call_graph(), &seeds)
                     .get(&entry)
                     .copied()
             }
@@ -815,30 +812,32 @@ pub(super) fn relocation_shortlists(
         min_fixed: opts.min_fixed,
         min_fixed_ratio: opts.min_fixed_ratio,
     };
-    let mut out = Vec::new();
-    for &idx in required {
-        if idx == ref_idx {
-            continue; // the reference build already has the function at the known site
-        }
-        let top =
-            identity::fingerprint_topk(&images[idx], &reference, SHORTLIST_K, SHORTLIST_FLOOR);
-        if top.is_empty() {
-            continue;
-        }
-        let entries = top
-            .into_iter()
-            .map(|(rva, similarity)| ShortlistEntry {
-                rva: rva as u64,
-                similarity,
-                aob: single_build_aob(&images[idx], rva, &aob_opts),
+    // The reference build already has the function at the known site.
+    required
+        .par_iter()
+        .filter(|&&idx| idx != ref_idx)
+        .filter_map(|&idx| {
+            let img = &images[idx];
+            let top = fingerprint::fingerprint_topk(img, &reference, SHORTLIST_K, SHORTLIST_FLOOR);
+            if top.is_empty() {
+                return None;
+            }
+            let rvas: Vec<usize> = top.iter().map(|&(rva, _)| rva).collect();
+            let entries = top
+                .iter()
+                .zip(single_build_aobs(img, &rvas, &aob_opts))
+                .map(|(&(rva, similarity), aob)| ShortlistEntry {
+                    rva: rva as u64,
+                    similarity,
+                    aob,
+                })
+                .collect();
+            Some(Shortlist {
+                label: img.label.clone(),
+                entries,
             })
-            .collect();
-        out.push(Shortlist {
-            label: images[idx].label.clone(),
-            entries,
-        });
-    }
-    out
+        })
+        .collect()
 }
 
 // Thresholds for the encoding-fingerprint relocation. The signal is a near-exact encoding match (it
@@ -874,20 +873,17 @@ pub(super) fn encoding_relocate(
     // as soon as a confident, unique match exists. This is the one anchor that crosses to x64 today; the
     // string/import/caller/vtable anchors are still x86-only (their addressing assumptions differ on
     // x64) and decline cleanly there.
-    let reference = encoding::encoding_stream(&images[ref_idx], ref_rva as usize);
-    if reference.len() < ENC_MIN_STREAM {
-        return None;
-    }
+    let reference = images[ref_idx].encoding_reference(ref_rva as usize)?;
 
     let mut per_version = Vec::with_capacity(required.len());
     let mut streams: Vec<Vec<u64>> = Vec::new();
     let mut min_sim = 1.0f64;
     for &idx in required {
         let img = &images[idx];
-        let (rva, sim, runner, ties) = encoding::best_encoding_match(img, &reference)?;
+        let (rva, sim, runner) = encoding::best_encoding_match(img, &reference)?;
         // A weak, tied, or non-unique best is not a confident relocation: decline the whole fallback
         // rather than emit a guessed RVA for this build.
-        if sim < ENC_MIN_SIMILARITY || ties != 1 || sim - runner < ENC_MIN_MARGIN {
+        if sim < ENC_MIN_SIMILARITY || sim - runner < ENC_MIN_MARGIN {
             return None;
         }
         min_sim = min_sim.min(sim);
@@ -919,11 +915,11 @@ pub(super) fn encoding_relocate(
     // A compact, stable label for the encoding identity (not a re-scannable byte pattern, like
     // `@fingerprint=`): the token count and a fold of the reference encoding stream.
     let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &t in &reference {
+    for &t in reference.tokens() {
         h ^= t;
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    let aob = format!("@encoding={}:{:016X}", reference.len(), h);
+    let aob = format!("@encoding={}:{:016X}", reference.tokens().len(), h);
 
     let ev = scoring::FingerprintEvidence {
         builds: required.len(),
@@ -1077,8 +1073,7 @@ pub(super) fn strand_relocate(
     // The reverse-search universe for the mutual-best test: every reference function entry plus the target
     // itself (in case it is reached mid-function and is not its own decode-verified entry). Strand sets are
     // computed once here and reused across every build, so the reference is never re-decoded per build.
-    let ref_model = model::AnalysisModel::build(&images[ref_idx]);
-    let mut ref_rvas: Vec<usize> = ref_model.entries().to_vec();
+    let mut ref_rvas: Vec<usize> = images[ref_idx].model().entries().to_vec();
     if !ref_rvas.contains(&entry) {
         ref_rvas.push(entry);
     }
@@ -1097,7 +1092,7 @@ pub(super) fn strand_relocate(
             Some(entry)
         } else {
             let img = &images[idx];
-            let b_rvas: Vec<usize> = model::AnalysisModel::build(img).entries().to_vec();
+            let b_rvas: Vec<usize> = img.model().entries().to_vec();
             if b_rvas.is_empty() {
                 None
             } else {

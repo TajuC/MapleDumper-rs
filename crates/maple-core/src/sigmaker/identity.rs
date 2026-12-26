@@ -1,14 +1,19 @@
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
 
+use super::lookup::{functions_referencing, prime_strings};
 use super::types::ImageInput;
-use super::{bitness, mem_target, read_at, read_region};
+use super::{bitness, mem_target, read_at};
 pub use crate::domain::StringAnchor;
 use crate::pattern::Arch;
+use crate::scanner::refs::displacements_to;
 
-const ID_WINDOW: usize = 256;
-const ID_MAX_INSTRS: usize = 24;
+/// How far before a site its function's prologue is looked for.
+pub(super) const PROLOGUE_REACH: usize = 1024;
+pub(super) const ID_WINDOW: usize = 256;
+pub(super) const ID_MAX_INSTRS: usize = 24;
 
 /// Recompile-stable identity of a function entry: mnemonic stream, CFG-lite block count, distinctive
 /// constants, and referenced strings. The cross-build consistency check compares these.
@@ -57,7 +62,14 @@ fn is_distinctive_const(v: u64) -> bool {
 
 fn read_string_ref(img: &ImageInput, abs: usize) -> Option<String> {
     let rva = abs.checked_sub(img.base).filter(|&r| r < img.size)?;
-    let bytes = read_at(img.source, img.base, rva, 64);
+    let copy;
+    let bytes = match img.source.view(abs, 64) {
+        Some(view) => view,
+        None => {
+            copy = read_at(img.source, img.base, rva, 64);
+            &copy
+        }
+    };
     let printable = |b: u8| (0x20..=0x7E).contains(&b);
     let ascii: String = bytes
         .iter()
@@ -80,6 +92,31 @@ fn read_string_ref(img: &ImageInput, abs: usize) -> Option<String> {
     (wide.len() >= 4).then_some(wide)
 }
 
+/// Something an instruction refers to that helps identify the function it is in.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum Evidence {
+    Constant(u64),
+    Text(String),
+}
+
+/// Hand every string and distinctive constant named by an operand of `instr` to `found`.
+pub(super) fn each_evidence(
+    img: &ImageInput,
+    instr: &Instruction,
+    mut found: impl FnMut(Evidence),
+) {
+    let immediates = (0..instr.op_count())
+        .filter(|&i| is_immediate_kind(instr.op_kind(i)))
+        .map(|i| instr.immediate(i));
+    for v in immediates.chain(mem_target(instr, img.arch).map(|a| a as u64)) {
+        if let Some(s) = read_string_ref(img, v as usize) {
+            found(Evidence::Text(s));
+        } else if !in_image(img, v) && is_distinctive_const(v) {
+            found(Evidence::Constant(v));
+        }
+    }
+}
+
 #[must_use]
 pub fn fn_identity(img: &ImageInput, target_rva: usize) -> FnIdentity {
     let bytes = read_at(img.source, img.base, target_rva, ID_WINDOW);
@@ -99,17 +136,10 @@ pub fn fn_identity(img: &ImageInput, target_rva: usize) -> FnIdentity {
             break;
         }
         mnemonics.push(instr.mnemonic() as u32);
-        let immediates = (0..instr.op_count())
-            .filter(|&i| is_immediate_kind(instr.op_kind(i)))
-            .map(|i| instr.immediate(i));
-        let refs = immediates.chain(mem_target(&instr, img.arch).map(|a| a as u64));
-        for v in refs {
-            if let Some(s) = read_string_ref(img, v as usize) {
-                strings.push(s);
-            } else if !in_image(img, v) && is_distinctive_const(v) {
-                constants.push(v);
-            }
-        }
+        each_evidence(img, &instr, |evidence| match evidence {
+            Evidence::Text(s) => strings.push(s),
+            Evidence::Constant(v) => constants.push(v),
+        });
         match instr.flow_control() {
             FlowControl::Call | FlowControl::IndirectCall => calls += 1,
             FlowControl::ConditionalBranch => {
@@ -147,185 +177,6 @@ pub fn fn_identity(img: &ImageInput, target_rva: usize) -> FnIdentity {
         constants,
         strings,
         mnemonics,
-    }
-}
-
-// Per-instruction features captured in a SINGLE linear decode of a region, so the per-boundary identity
-// scan does not re-decode the same instruction once per overlapping window. Everything `fn_identity` reads
-// from a decoded instruction is recorded here; `identity_from_events` then reproduces `fn_identity` exactly
-// by aggregating these forward, with no further decoding. See `for_each_boundary_identity`.
-struct InstrFeat {
-    ip: u64,
-    len: u64,
-    mnemonic: u32,
-    flow: FlowControl,
-    branch_target: u64,
-    next_ip: u64,
-    strings: Vec<String>,
-    constants: Vec<u64>,
-}
-
-// One linear decode of a code region, mirroring `instruction_boundaries`' resync byte-for-byte: a decode
-// position yields `Some(feat)` for a valid instruction and `None` for an invalid byte (after which the
-// decoder advances one byte). The position list is therefore identical to `instruction_boundaries`, and
-// each `Some` carries exactly what `fn_identity` extracts from that instruction (string/constant refs
-// computed once here instead of at every overlapping window).
-fn region_events(
-    img: &ImageInput,
-    region_base: usize,
-    region_size: usize,
-) -> Vec<(usize, Option<InstrFeat>)> {
-    let bytes = read_region(img.source, region_base, region_size);
-    let mut decoder = Decoder::with_ip(
-        bitness(img.arch),
-        &bytes,
-        region_base as u64,
-        DecoderOptions::NONE,
-    );
-    let mut instr = Instruction::default();
-    let mut out: Vec<(usize, Option<InstrFeat>)> = Vec::new();
-    while decoder.can_decode() {
-        let pos = decoder.position();
-        // iced's `set_position` (used on resync below) moves the buffer offset but NOT the IP, so after an
-        // invalid byte the decoder's IP drifts from the real position. Re-anchor the IP to this position
-        // every step so `instr.ip()`/`next_ip()`/`near_branch_target()` match a fresh decode from here,
-        // exactly as the naive per-boundary `fn_identity` (a fresh decoder with `with_ip`) sees them.
-        decoder.set_ip((region_base + pos) as u64);
-        let rva = (region_base - img.base) + pos;
-        decoder.decode_out(&mut instr);
-        if instr.is_invalid() || instr.len() == 0 {
-            out.push((rva, None));
-            let _ = decoder.set_position(pos + 1);
-            continue;
-        }
-        let mut strings: Vec<String> = Vec::new();
-        let mut constants: Vec<u64> = Vec::new();
-        let immediates = (0..instr.op_count())
-            .filter(|&i| is_immediate_kind(instr.op_kind(i)))
-            .map(|i| instr.immediate(i));
-        let refs = immediates.chain(mem_target(&instr, img.arch).map(|a| a as u64));
-        for v in refs {
-            if let Some(s) = read_string_ref(img, v as usize) {
-                strings.push(s);
-            } else if !in_image(img, v) && is_distinctive_const(v) {
-                constants.push(v);
-            }
-        }
-        out.push((
-            rva,
-            Some(InstrFeat {
-                ip: instr.ip(),
-                len: instr.len() as u64,
-                mnemonic: instr.mnemonic() as u32,
-                flow: instr.flow_control(),
-                branch_target: instr.near_branch_target(),
-                next_ip: instr.next_ip(),
-                strings,
-                constants,
-            }),
-        ));
-    }
-    out
-}
-
-// Reproduce `fn_identity` for the boundary at `events[e]` by aggregating the precomputed features forward,
-// with NO decoding. Output-identical to `fn_identity(img, events[e].0)` for every interior boundary: the
-// instruction stream a fresh decode would walk from `ip0` is exactly the contiguous run of `Some` events
-// here (x86 decode is stateless per instruction). The only window `fn_identity` reads that this region pass
-// cannot see is one that spills past the region end into adjacent data; for those boundaries (within one
-// `ID_WINDOW` of the region end) it falls back to the real `fn_identity`, so the result is exact everywhere.
-fn identity_from_events(
-    img: &ImageInput,
-    region_end_ip: u64,
-    events: &[(usize, Option<InstrFeat>)],
-    e: usize,
-) -> FnIdentity {
-    let rva = events[e].0;
-    let ip0 = (img.base + rva) as u64;
-    // The window can read past the region into data; reproduce that by decoding it directly.
-    if ip0 + ID_WINDOW as u64 > region_end_ip {
-        return fn_identity(img, rva);
-    }
-    // An invalid byte yields an immediate break in fn_identity: just the entry block, nothing else.
-    if events[e].1.is_none() {
-        return FnIdentity {
-            blocks: 1,
-            ..FnIdentity::default()
-        };
-    }
-    let end_ip = ip0 + ID_WINDOW as u64;
-    let mut mnemonics: Vec<u32> = Vec::new();
-    let mut constants: Vec<u64> = Vec::new();
-    let mut strings: Vec<String> = Vec::new();
-    let mut blocks: BTreeSet<u64> = BTreeSet::from([ip0]);
-    let (mut calls, mut branches, mut returns) = (0usize, 0usize, 0usize);
-    let mut expected = ip0;
-    let mut j = e;
-    while j < events.len() && mnemonics.len() < ID_MAX_INSTRS {
-        let Some(f) = &events[j].1 else { break };
-        // Non-contiguous (only across a resync) or an instruction the 256-byte window cannot hold: a fresh
-        // decode would hit an invalid/short read here and break, so stop without including it.
-        if f.ip != expected || f.ip + f.len > end_ip {
-            break;
-        }
-        mnemonics.push(f.mnemonic);
-        strings.extend(f.strings.iter().cloned());
-        constants.extend(f.constants.iter().copied());
-        match f.flow {
-            FlowControl::Call | FlowControl::IndirectCall => calls += 1,
-            FlowControl::ConditionalBranch => {
-                branches += 1;
-                if (ip0..end_ip).contains(&f.branch_target) {
-                    blocks.insert(f.branch_target);
-                }
-                blocks.insert(f.next_ip);
-            }
-            FlowControl::UnconditionalBranch => {
-                branches += 1;
-                if (ip0..end_ip).contains(&f.branch_target) {
-                    blocks.insert(f.branch_target);
-                }
-            }
-            FlowControl::Return => {
-                returns += 1;
-                break;
-            }
-            _ => {}
-        }
-        expected += f.len;
-        j += 1;
-    }
-    constants.sort_unstable();
-    constants.dedup();
-    strings.sort();
-    strings.dedup();
-    FnIdentity {
-        instr_count: mnemonics.len(),
-        blocks: blocks.len(),
-        calls,
-        branches,
-        returns,
-        constants,
-        strings,
-        mnemonics,
-    }
-}
-
-// Visit every instruction-boundary window in the image's code (the same boundaries and identities as
-// `instruction_boundaries` + `fn_identity` at each), decoding each region only ONCE instead of re-decoding
-// every overlapping 24-instruction window. This is the hot path of the fingerprint scan: best-match and
-// top-k both stream through it. x86 only, matching the windowing of `enclosing_function`.
-fn for_each_boundary_identity(img: &ImageInput, mut f: impl FnMut(usize, &FnIdentity)) {
-    if !matches!(img.arch, Arch::X86) {
-        return;
-    }
-    for region in &img.code_regions {
-        let region_end_ip = (region.base + region.size) as u64;
-        let events = region_events(img, region.base, region.size);
-        for e in 0..events.len() {
-            let id = identity_from_events(img, region_end_ip, &events, e);
-            f(events[e].0, &id);
-        }
     }
 }
 
@@ -374,11 +225,15 @@ fn lcs_len(a: &[u32], b: &[u32]) -> usize {
 // (e.g. 6 vs 7 shared-prefix mnemonics scores 12/13) instead of collapsing the way a strict
 // leading-prefix match would. Two empty streams are vacuously identical.
 fn mnemonic_similarity(a: &[u32], b: &[u32]) -> f64 {
-    let total = a.len() + b.len();
+    dice(lcs_len(a, b), a.len() + b.len())
+}
+
+pub(super) fn dice(common: usize, total: usize) -> f64 {
     if total == 0 {
-        return 1.0;
+        1.0
+    } else {
+        (2.0 * common as f64) / total as f64
     }
-    (2.0 * lcs_len(a, b) as f64) / total as f64
 }
 
 fn count_agreement(a: usize, b: usize) -> f64 {
@@ -390,7 +245,56 @@ fn count_agreement(a: usize, b: usize) -> f64 {
     }
 }
 
+/// The control-flow shape of a function: how many blocks, calls, branches and returns it has.
+#[derive(Clone, Copy)]
+pub(super) struct Shape {
+    pub blocks: usize,
+    pub calls: usize,
+    pub branches: usize,
+    pub returns: usize,
+}
+
+impl Shape {
+    pub(super) fn agreement(&self, other: &Self) -> f64 {
+        (count_agreement(self.blocks, other.blocks)
+            + count_agreement(self.calls, other.calls)
+            + count_agreement(self.branches, other.branches)
+            + count_agreement(self.returns, other.returns))
+            / 4.0
+    }
+}
+
+/// The weighted similarity of two identities from the agreement of each component. A component neither
+/// side has evidence for is `None` and leaves its weight to the others.
+pub(super) fn blend(
+    mnemonics: f64,
+    structure: f64,
+    constants: Option<f64>,
+    strings: Option<f64>,
+) -> f64 {
+    let mut score = 0.40 * mnemonics + 0.25 * structure;
+    let mut weight = 0.40 + 0.25;
+    if let Some(constants) = constants {
+        score += 0.20 * constants;
+        weight += 0.20;
+    }
+    if let Some(strings) = strings {
+        score += 0.15 * strings;
+        weight += 0.15;
+    }
+    (score / weight).clamp(0.0, 1.0)
+}
+
 impl FnIdentity {
+    pub(super) fn shape(&self) -> Shape {
+        Shape {
+            blocks: self.blocks,
+            calls: self.calls,
+            branches: self.branches,
+            returns: self.returns,
+        }
+    }
+
     /// A 0.0..=1.0 similarity to another function identity, blending an order-preserving mnemonic
     /// stream comparison, the CFG-lite block/call/branch/return shape, and the distinctive-constant
     /// and string-reference sets. Identical identities score 1.0. Unlike fingerprint equality this
@@ -402,23 +306,12 @@ impl FnIdentity {
     /// rest, so the blend stays a 0.0..=1.0 score normalised over the evidence actually present.
     #[must_use]
     pub fn similarity(&self, other: &FnIdentity) -> f64 {
-        let mnem = mnemonic_similarity(&self.mnemonics, &other.mnemonics);
-        let structure = (count_agreement(self.blocks, other.blocks)
-            + count_agreement(self.calls, other.calls)
-            + count_agreement(self.branches, other.branches)
-            + count_agreement(self.returns, other.returns))
-            / 4.0;
-        let mut score = 0.40 * mnem + 0.25 * structure;
-        let mut weight = 0.40 + 0.25;
-        if let Some(consts) = jaccard_opt(&self.constants, &other.constants) {
-            score += 0.20 * consts;
-            weight += 0.20;
-        }
-        if let Some(strings) = jaccard_opt(&self.strings, &other.strings) {
-            score += 0.15 * strings;
-            weight += 0.15;
-        }
-        (score / weight).clamp(0.0, 1.0)
+        blend(
+            mnemonic_similarity(&self.mnemonics, &other.mnemonics),
+            self.shape().agreement(&other.shape()),
+            jaccard_opt(&self.constants, &other.constants),
+            jaccard_opt(&self.strings, &other.strings),
+        )
     }
 
     #[must_use]
@@ -447,33 +340,22 @@ impl FnIdentity {
 #[must_use]
 pub fn xref_count(img: &ImageInput, target_rva: usize) -> usize {
     let target = (img.base + target_rva) as i64;
-    let rel32 = |w: &[u8]| i32::from_le_bytes([w[0], w[1], w[2], w[3]]) as i64;
     let x64 = matches!(img.arch, Arch::X64);
-    img.code_regions
-        .iter()
-        .map(|region| {
-            let bytes = read_region(img.source, region.base, region.size);
-            let calls = bytes
-                .windows(5)
-                .enumerate()
-                .filter(|(i, w)| {
-                    matches!(w[0], 0xE8 | 0xE9)
-                        && (region.base + i + 5) as i64 + rel32(&w[1..]) == target
-                })
-                .count();
-            let leas = bytes
-                .windows(7)
-                .enumerate()
-                .filter(|(j, w)| {
-                    x64 && w[0] == 0x48
-                        && w[1] == 0x8D
-                        && w[2] & 0xC7 == 0x05
-                        && (region.base + j + 7) as i64 + rel32(&w[3..]) == target
-                })
-                .count();
-            calls + leas
-        })
-        .sum()
+    img.scan_code(6, |rva, bytes, accept| {
+        let mut count = 0;
+        displacements_to(bytes, target - (img.base + rva) as i64, 0, |operand, _| {
+            let opcode = |back: usize| operand.checked_sub(back).filter(|&at| at < accept);
+            let branch = opcode(1).is_some_and(|at| matches!(bytes[at], 0xE8 | 0xE9));
+            let lea = x64
+                && opcode(3).is_some_and(|at| {
+                    bytes[at..].starts_with(&[0x48, 0x8D]) && bytes[at + 2] & 0xC7 == 0x05
+                });
+            count += usize::from(branch) + usize::from(lea);
+        });
+        count
+    })
+    .into_iter()
+    .sum()
 }
 
 /// Every instruction-boundary RVA in an x86 image's executable regions, by linear disassembly. A
@@ -481,14 +363,14 @@ pub fn xref_count(img: &ImageInput, target_rva: usize) -> usize {
 /// (the real GMS v83/v84 target is a *mid-function* code site reached by neither), so the only
 /// enumeration that can relocate an arbitrary code window is the set of real instruction starts. On an
 /// invalid byte the sweep advances one byte and resyncs, so a data island in `.text` cannot derail it.
-/// Now the test-only reference enumeration: the production fingerprint scan streams through
-/// [`for_each_boundary_identity`] (one decode per region), and the corpus equivalence test checks the two
-/// agree boundary-for-boundary and identity-for-identity.
+/// The serial definition the tests hold the fingerprint scan's [`Boundaries`] to.
+///
+/// [`Boundaries`]: super::fingerprint::Boundaries
 #[cfg(test)]
-fn instruction_boundaries(img: &ImageInput) -> Vec<usize> {
+pub(super) fn instruction_boundaries(img: &ImageInput) -> Vec<usize> {
     let mut out: Vec<usize> = Vec::new();
     for region in &img.code_regions {
-        let bytes = read_region(img.source, region.base, region.size);
+        let bytes = super::read_region(img.source, region.base, region.size);
         let mut decoder = Decoder::with_ip(
             bitness(img.arch),
             &bytes,
@@ -508,158 +390,6 @@ fn instruction_boundaries(img: &ImageInput) -> Vec<usize> {
     out
 }
 
-/// The best fingerprint match for `reference` among every instruction-boundary code window in an
-/// image. Returns the winning RVA, its similarity, the best similarity of any *other* window more than
-/// one instruction away (the runner-up, so the caller can require a uniqueness margin), and the
-/// winner's identity. Adjacent boundaries overlap heavily and would otherwise be their own near-equal
-/// runner-up, so the runner-up ignores windows within `MIN_DISTINCT_GAP` bytes of the winner. `None`
-/// only when the image has no decodable code. x86 only: the windowing matches `enclosing_function`.
-///
-/// This is a linear scan of every instruction start in `.text`, so it is the heavy path; it runs only
-/// as the last-resort fallback in generation, after byte and string anchors have both failed.
-#[must_use]
-pub fn best_fingerprint_match(
-    img: &ImageInput,
-    reference: &FnIdentity,
-) -> Option<(usize, f64, f64, FnIdentity)> {
-    if !matches!(img.arch, Arch::X86) {
-        return None;
-    }
-    // Two windows closer than this are the same match shifted by a byte or two, not distinct rivals.
-    const MIN_DISTINCT_GAP: usize = 16;
-    let mut best: Option<(usize, f64, FnIdentity)> = None;
-    let mut runner_up = 0.0f64;
-    for_each_boundary_identity(img, |rva, id| {
-        let sim = reference.similarity(id);
-        match best.take() {
-            // A new winner: the old winner becomes a rival only if it is far enough to be distinct.
-            Some((brva, bsim, _)) if sim > bsim => {
-                if brva.abs_diff(rva) >= MIN_DISTINCT_GAP {
-                    runner_up = runner_up.max(bsim);
-                }
-                best = Some((rva, sim, id.clone()));
-            }
-            // Not a winner: it raises the runner-up only if far enough from the current winner.
-            Some(prev) => {
-                if prev.0.abs_diff(rva) >= MIN_DISTINCT_GAP {
-                    runner_up = runner_up.max(sim);
-                }
-                best = Some(prev);
-            }
-            None => best = Some((rva, sim, id.clone())),
-        }
-    });
-    best.map(|(rva, sim, id)| (rva, sim, runner_up, id))
-}
-
-/// The top `k` instruction-boundary windows by similarity to `reference`, at least `floor`, each more
-/// than one instruction apart (gap-deduped). For the last-resort shortlist: when nothing pinned the
-/// function uniquely, this surfaces the family of structural near-duplicates it belongs to so the
-/// caller can list them for manual disambiguation. x86 only; empty on a non-x86 image.
-#[must_use]
-pub(super) fn fingerprint_topk(
-    img: &ImageInput,
-    reference: &FnIdentity,
-    k: usize,
-    floor: f64,
-) -> Vec<(usize, f64)> {
-    if !matches!(img.arch, Arch::X86) {
-        return Vec::new();
-    }
-    const GAP: usize = 16;
-    let mut scored: Vec<(usize, f64)> = Vec::new();
-    for_each_boundary_identity(img, |rva, id| {
-        let sim = reference.similarity(id);
-        if sim >= floor {
-            scored.push((rva, sim));
-        }
-    });
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let mut out: Vec<(usize, f64)> = Vec::new();
-    for (rva, sim) in scored {
-        if out.iter().any(|(r, _)| r.abs_diff(rva) < GAP) {
-            continue;
-        }
-        out.push((rva, sim));
-        if out.len() >= k {
-            break;
-        }
-    }
-    out
-}
-
-/// Test-only equivalence oracle: confirm the fast single-decode scan ([`for_each_boundary_identity`])
-/// reproduces the naive per-boundary [`fn_identity`] EXACTLY for `img`. Returns `None` when every boundary
-/// agrees (same rva, same identity in every field), or `Some((rva, naive, streamed))` for the first
-/// divergence. Driven over the real GMS lineage by the `--ignored` corpus harness, so the optimisation is
-/// proven byte-equivalent on real code, not merely argued.
-#[cfg(test)]
-pub(super) fn fingerprint_scan_divergence(img: &ImageInput) -> Option<(usize, String, String)> {
-    let naive: Vec<(usize, FnIdentity)> = instruction_boundaries(img)
-        .into_iter()
-        .map(|rva| (rva, fn_identity(img, rva)))
-        .collect();
-    let mut streamed: Vec<(usize, FnIdentity)> = Vec::new();
-    for_each_boundary_identity(img, |rva, id| streamed.push((rva, id.clone())));
-    if naive.len() != streamed.len() {
-        return Some((
-            0,
-            format!("naive {} boundaries", naive.len()),
-            format!("streamed {} boundaries", streamed.len()),
-        ));
-    }
-    naive
-        .iter()
-        .zip(&streamed)
-        .find(|((r1, a), (r2, b))| r1 != r2 || a != b)
-        .map(|((r1, a), (_, b))| (*r1, a.fingerprint(), b.fingerprint()))
-}
-
-fn find_string_in_data(img: &ImageInput, text: &str) -> Option<usize> {
-    let ascii = text.as_bytes();
-    let utf16: Vec<u8> = ascii.iter().flat_map(|&b| [b, 0]).collect();
-    img.regions.iter().find_map(|r| {
-        let bytes = read_region(img.source, r.base, r.size);
-        [ascii, &utf16]
-            .into_iter()
-            .find_map(|needle| bytes.windows(needle.len()).position(|w| w == needle))
-            .map(|pos| r.base + pos)
-    })
-}
-
-fn string_ref_sites(bytes: &[u8], base: usize, data_abs: usize, arch: Arch) -> Vec<usize> {
-    match arch {
-        Arch::X86 => {
-            let key = (data_abs as u32).to_le_bytes();
-            bytes
-                .windows(4)
-                .enumerate()
-                .filter(|(_, w)| *w == key)
-                .map(|(i, _)| base + i)
-                .collect()
-        }
-        Arch::X64 => bytes
-            .windows(7)
-            .enumerate()
-            .filter_map(|(i, w)| {
-                let lea = w[0] & 0xFB == 0x48 && w[1] == 0x8D && w[2] & 0xC7 == 0x05;
-                let disp = i32::from_le_bytes([w[3], w[4], w[5], w[6]]) as i64;
-                (lea && (base + i + 7) as i64 + disp == data_abs as i64).then_some(base + i)
-            })
-            .collect(),
-    }
-}
-
-fn xref_sites(img: &ImageInput, data_abs: usize) -> Vec<usize> {
-    img.code_regions
-        .iter()
-        .flat_map(|region| {
-            let bytes = read_region(img.source, region.base, region.size);
-            string_ref_sites(&bytes, region.base, data_abs, img.arch)
-        })
-        .collect()
-}
-
 // Walk back to the nearest standard frame prologue so an anchor resolves to the function entry, not
 // the mid-body reference; this also collapses several references inside one function to a single site.
 // The prologue is arch-specific: `push ebp; mov ebp, esp` on x86, `push rbp; mov rbp, rsp` on x64. A
@@ -667,11 +397,13 @@ fn xref_sites(img: &ImageInput, data_abs: usize) -> Vec<usize> {
 // caller's uniqueness/identity gates reject any wrong landing; authoritative .pdata/RUNTIME_FUNCTION
 // detection would pin the frameless ones too (tracked on #12).
 pub(super) fn enclosing_function(img: &ImageInput, site_rva: usize) -> usize {
-    let prologue: &[u8] = match img.arch {
-        Arch::X86 => &[0x55, 0x8B, 0xEC],
-        Arch::X64 => &[0x55, 0x48, 0x8B, 0xEC],
-    };
-    let start = site_rva.saturating_sub(1024);
+    let start = site_rva.saturating_sub(PROLOGUE_REACH);
+    if let Some(prologues) = img.known_prologues() {
+        let after = prologues.partition_point(|&p| p <= site_rva);
+        let nearest = after.checked_sub(1).map(|i| prologues[i]);
+        return nearest.filter(|&p| p >= start).unwrap_or(site_rva);
+    }
+    let prologue = prologue(img.arch);
     let bytes = read_at(
         img.source,
         img.base,
@@ -686,30 +418,36 @@ pub(super) fn enclosing_function(img: &ImageInput, site_rva: usize) -> usize {
         .map_or(site_rva, |(i, _)| start + i)
 }
 
-fn functions_referencing(img: &ImageInput, text: &str) -> Option<BTreeSet<usize>> {
-    let data_abs = find_string_in_data(img, text)?;
-    let set: BTreeSet<usize> = xref_sites(img, data_abs)
-        .into_iter()
-        .map(|site| enclosing_function(img, site - img.base))
-        .collect();
-    (!set.is_empty()).then_some(set)
+/// The bytes a framed function starts with.
+pub(super) fn prologue(arch: Arch) -> &'static [u8] {
+    match arch {
+        Arch::X86 => &[0x55, 0x8B, 0xEC],
+        Arch::X64 => &[0x55, 0x48, 0x8B, 0xEC],
+    }
 }
 
-fn only(set: BTreeSet<usize>) -> Option<usize> {
-    let mut it = set.into_iter();
-    it.next().filter(|_| it.next().is_none())
+fn only(mut functions: impl Iterator<Item = usize>) -> Option<usize> {
+    functions.next().filter(|_| functions.next().is_none())
 }
 
 #[must_use]
 pub fn resolve_string_anchor(img: &ImageInput, anchor: &StringAnchor) -> Option<usize> {
     let primary = functions_referencing(img, &anchor.text)?;
     match &anchor.also {
-        None => only(primary),
+        None => only(primary.iter().copied()),
         Some(second) => {
             let secondary = functions_referencing(img, second)?;
-            only(primary.intersection(&secondary).copied().collect())
+            only(primary.intersection(&secondary).copied())
         }
     }
+}
+
+/// The strings of the function at `target_rva` worth anchoring on, longest first.
+pub(super) fn anchor_strings(img: &ImageInput, target_rva: usize) -> Vec<String> {
+    let mut strings = fn_identity(img, target_rva).strings;
+    strings.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    strings.truncate(6);
+    strings
 }
 
 /// Build a string anchor for the function at `target_rva`. Prefers a single string that already pins
@@ -717,10 +455,9 @@ pub fn resolve_string_anchor(img: &ImageInput, anchor: &StringAnchor) -> Option<
 /// to exactly that function. Returns `None` if its strings cannot isolate it.
 #[must_use]
 pub fn make_string_anchor(img: &ImageInput, target_rva: usize) -> Option<StringAnchor> {
-    let mut strings = fn_identity(img, target_rva).strings;
-    strings.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    strings.truncate(6);
-    let sets: Vec<(String, BTreeSet<usize>)> = strings
+    let strings = anchor_strings(img, target_rva);
+    prime_strings(img, strings.iter().map(String::as_str));
+    let sets: Vec<(String, Arc<BTreeSet<usize>>)> = strings
         .into_iter()
         .filter_map(|s| functions_referencing(img, &s).map(|f| (s, f)))
         .collect();
@@ -795,6 +532,7 @@ mod tests {
             packed: false,
             pack_reasons: Vec::new(),
             reloc: None,
+            index: Default::default(),
         };
         let anchor = make_string_anchor(&img, 0).expect("an x64 string anchor");
         assert_eq!(anchor.text, "MapleX64");

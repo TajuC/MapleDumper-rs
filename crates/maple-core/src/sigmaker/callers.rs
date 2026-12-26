@@ -10,7 +10,10 @@
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction};
 
-use super::identity::{FnIdentity, fn_identity, make_string_anchor, resolve_string_anchor};
+use super::identity::{
+    FnIdentity, anchor_strings, fn_identity, make_string_anchor, resolve_string_anchor,
+};
+use super::lookup::prime_strings;
 use super::types::ImageInput;
 use super::{bitness, read_at};
 use crate::domain::StringAnchor;
@@ -95,8 +98,17 @@ fn best_callee(
 /// Returns `None` if no caller string-anchors or the target is not the caller's distinctive callee.
 #[must_use]
 pub(super) fn make_caller_anchor(img: &ImageInput, target_rva: usize) -> Option<CallerAnchor> {
+    // Callers are tried in order until one works. Looking their strings up a batch at a time costs little
+    // more than one lookup, and a hot function can have thousands of callers without a usable string.
+    const BATCH: usize = 32;
     let target = fn_identity(img, target_rva);
-    for caller in super::model::AnalysisModel::build(img).callers_of(img, target_rva) {
+    let callers = img.model().callers_of(img, target_rva);
+    for (i, &caller) in callers.iter().enumerate() {
+        if i % BATCH == 0 {
+            let batch = &callers[i..callers.len().min(i + BATCH)];
+            let strings: Vec<String> = batch.iter().flat_map(|&c| anchor_strings(img, c)).collect();
+            prime_strings(img, strings.iter().map(String::as_str));
+        }
         let Some(sa) = make_string_anchor(img, caller) else {
             continue;
         };
@@ -170,6 +182,7 @@ mod tests {
             packed: false,
             pack_reasons: Vec::new(),
             reloc: None,
+            index: Default::default(),
         };
 
         let anchor = make_caller_anchor(&img, 0x180).expect("a caller anchor for C via G's string");
@@ -209,6 +222,7 @@ mod tests {
             packed: false,
             pack_reasons: Vec::new(),
             reloc: None,
+            index: Default::default(),
         };
         assert!(make_caller_anchor(&img, 0x180).is_none());
     }
@@ -254,6 +268,7 @@ mod tests {
             packed: false,
             pack_reasons: Vec::new(),
             reloc: None,
+            index: Default::default(),
         };
 
         let anchor =

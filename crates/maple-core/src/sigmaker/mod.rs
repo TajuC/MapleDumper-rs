@@ -2,8 +2,11 @@ use crate::fileimage::{RelocKind, RelocLookup};
 use crate::memory::MemorySource;
 use crate::pattern::{Arch, Signature, try_signature_from_aob};
 use crate::resolver::decode_rel_target;
-use crate::scanner::{CompiledPattern, find_all};
+use crate::scanner::refs::displacements_to;
+use crate::scanner::{CompiledPattern, ScannerIndex, each_match};
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind, Register};
+use rayon::prelude::*;
+use std::ops::ControlFlow;
 
 mod scoring;
 mod types;
@@ -25,15 +28,23 @@ pub(super) fn bitness(arch: Arch) -> u32 {
 // short read at a region boundary or an unmapped page must shrink the slice, not fabricate data the
 // signature logic would then anchor on.
 pub(super) fn read_region(src: &dyn MemorySource, base: usize, size: usize) -> Vec<u8> {
+    const PART: usize = 1 << 20;
     let mut buf = vec![0u8; size];
-    let mut off = 0;
-    while off < size {
-        match src.read_into(base + off, &mut buf[off..]) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => off += n,
-        }
-    }
-    buf.truncate(off);
+    let end = buf
+        .par_chunks_mut(PART)
+        .enumerate()
+        .filter_map(|(k, part)| {
+            let mut off = 0;
+            while off < part.len() {
+                match src.read_into_zeros(base + k * PART + off, &mut part[off..]) {
+                    Ok(0) | Err(_) => return Some(k * PART + off),
+                    Ok(n) => off += n,
+                }
+            }
+            None
+        })
+        .min();
+    buf.truncate(end.unwrap_or(size));
     buf
 }
 
@@ -50,38 +61,6 @@ pub(super) fn read_at(src: &dyn MemorySource, base: usize, rva: usize, len: usiz
     buf
 }
 
-pub(super) struct CodeCache {
-    image_base: usize,
-    regions: Vec<(usize, Vec<u8>)>,
-}
-
-impl CodeCache {
-    pub(super) fn build(img: &ImageInput) -> Self {
-        let regions = img
-            .code_regions
-            .iter()
-            .map(|r| (r.base, read_region(img.source, r.base, r.size)))
-            .collect();
-        Self {
-            image_base: img.base,
-            regions,
-        }
-    }
-
-    pub(super) fn locate(&self, pat: &CompiledPattern) -> (usize, Option<u64>) {
-        let mut count = 0;
-        let mut first: Option<u64> = None;
-        for (base, bytes) in &self.regions {
-            for off in find_all(bytes, pat) {
-                count += 1;
-                let rva = (base + off - self.image_base) as u64;
-                first = Some(first.map_or(rva, |f| f.min(rva)));
-            }
-        }
-        (count, first)
-    }
-}
-
 mod aob;
 mod bytepath;
 mod callers;
@@ -89,32 +68,40 @@ mod chain;
 mod constants;
 mod encoding;
 mod ensemble;
+mod fingerprint;
 mod graph;
 mod identity;
 mod imports;
+mod index;
 mod inspect;
+mod lookup;
 mod model;
 mod relocate;
 mod strands;
+mod sweep;
 mod validate;
 mod vtable;
 use aob::collapse_aob_ranges;
+pub use index::ImageIndex;
 pub use inspect::{DisasmLine, FunctionInsight, VtableInsight, inspect_function};
 // The byte-path minting and AOB machinery; imported back so the relocation anchors, identity, and the test
 // harnesses reach `single_build_aob`/`mem_target` through `use super::*` (as when these lived here), and the
 // generator calls the site builders directly.
-use bytepath::{branch_sites, candidate_at, mem_target, ptr_sites, single_build_aob};
+use bytepath::{
+    Window, candidates, mem_target, reference_sites, single_build_aob, single_build_aobs,
+};
 use chain::relocate_path;
 use ensemble::{anchor_landing, ensemble_decide};
+pub use fingerprint::best_fingerprint_match;
 pub use identity::{
-    FnIdentity, StringAnchor, best_fingerprint_match, fn_identity, make_string_anchor,
-    resolve_string_anchor, xref_count,
+    FnIdentity, StringAnchor, fn_identity, make_string_anchor, resolve_string_anchor, xref_count,
 };
 use relocate::{
     caller_relocate, constant_relocate, encoding_relocate, fingerprint_relocate, graph_relocate,
     import_relocate, relocation_shortlists, strand_relocate, string_anchor_candidate,
     vtable_relocate,
 };
+use sweep::{Resync, Sweep};
 // The relocation anchors' tuned constants live in `relocate` now; the corpus harnesses assert against
 // them, so re-export everything there for the test modules (test-only, so nothing is dead in the library).
 #[cfg(test)]
@@ -208,12 +195,22 @@ fn ensemble_relocate(
     if strand_channel_enabled() {
         anchors.push((AnchorKind::Strand, strand_relocate));
     }
-    let mut found: Vec<(AnchorKind, SigCandidate)> = Vec::new();
-    for (kind, f) in anchors {
-        if let Some(c) = f(images, required, ref_idx, ref_rva, opts) {
-            found.push((kind, c));
-        }
-    }
+    // Several channels start from the calls and prologues of each build, and one from what is worked out
+    // about the target's encoding. Have it all ready before the channels fan out, or they would do it more
+    // than once, or queue behind each other for it.
+    images[ref_idx].encoding_reference(ref_rva as usize);
+    required
+        .par_iter()
+        .map(|&idx| &images[idx])
+        .filter(|img| matches!(img.arch, Arch::X86))
+        .for_each(|img| {
+            img.model();
+            img.prologues();
+        });
+    let mut found: Vec<(AnchorKind, SigCandidate)> = anchors
+        .into_par_iter()
+        .filter_map(|(kind, f)| Some((kind, f(images, required, ref_idx, ref_rva, opts)?)))
+        .collect();
     if found.is_empty() {
         return None;
     }
@@ -287,6 +284,7 @@ pub fn generate_with_progress(
     opts: &SigOptions,
     progress: &mut dyn FnMut(SigStage),
 ) -> SigReport {
+    encoding::load_opcode_tables();
     let arch = images.first().map_or(Arch::X64, |i| i.arch);
     let inputs: Vec<InputInfo> = images
         .iter()
@@ -344,143 +342,105 @@ pub fn generate_with_progress(
     }
     let unique_builds = required.len();
     let any_packed = images.iter().any(|i| i.packed);
-    let mut caches: Vec<(usize, CodeCache)> = Vec::with_capacity(required.len());
     for (n, &i) in required.iter().enumerate() {
         progress(SigStage::ReadingCode {
             build: n + 1,
             total: required.len(),
         });
-        caches.push((i, CodeCache::build(&images[i])));
+        images[i].code();
     }
-    let cache_of = |idx: usize| {
-        &caches
-            .iter()
-            .find(|(i, _)| *i == idx)
-            .expect("a required image index always has a built code cache")
-            .1
-    };
 
     progress(SigStage::LocatingTarget);
     let mut aob_found: Vec<(usize, u64)> = Vec::new();
-    let (ref_idx, ref_rva, _seed_len, seed_mask): (usize, u64, usize, Option<Vec<bool>>) =
-        match spec {
-            TargetSpec::Aob(aob) => {
-                let sig = match try_signature_from_aob(aob) {
-                    Ok(s) => s,
-                    Err(reason) => {
-                        diagnostics.push(Diag::InvalidAob { reason });
-                        return fail(diagnostics, unique_builds, dup_groups);
-                    }
-                };
-                let Some(pat) = CompiledPattern::new(&sig) else {
-                    diagnostics.push(Diag::InvalidAob {
-                        reason: "signature is empty".to_string(),
-                    });
-                    return fail(diagnostics, unique_builds, dup_groups);
-                };
-                for &idx in &required {
-                    let (count, rva) = cache_of(idx).locate(&pat);
-                    match (count, rva) {
-                        (1, Some(r)) => aob_found.push((idx, r)),
-                        (0, _) => diagnostics.push(Diag::MissingInImage {
-                            label: images[idx].label.clone(),
-                        }),
-                        (n, _) if n > 1 => diagnostics.push(Diag::AmbiguousInImage {
-                            label: images[idx].label.clone(),
-                            count: n,
-                        }),
-                        _ => {}
-                    }
-                }
-                let Some(&(idx, r)) = aob_found.first() else {
-                    return fail(diagnostics, unique_builds, dup_groups);
-                };
-                (idx, r, sig.bytes.len(), Some(sig.mask))
-            }
-            TargetSpec::Ref { image, rva } => {
-                if *image >= images.len() {
-                    diagnostics.push(Diag::BuildFailed);
+    let (ref_idx, ref_rva, seed_mask): (usize, u64, Option<Vec<bool>>) = match spec {
+        TargetSpec::Aob(aob) => {
+            let sig = match try_signature_from_aob(aob) {
+                Ok(s) => s,
+                Err(reason) => {
+                    diagnostics.push(Diag::InvalidAob { reason });
                     return fail(diagnostics, unique_builds, dup_groups);
                 }
-                // map to the representative of its dup group
-                let ref_idx = required
-                    .iter()
-                    .copied()
-                    .find(|&r| images[r].code_hash == images[*image].code_hash)
-                    .unwrap_or(*image);
-                (ref_idx, *rva, 1, None)
+            };
+            let Some(pat) = CompiledPattern::new(&sig) else {
+                diagnostics.push(Diag::InvalidAob {
+                    reason: "signature is empty".to_string(),
+                });
+                return fail(diagnostics, unique_builds, dup_groups);
+            };
+            for &idx in &required {
+                let (count, rva) = images[idx].locate(&pat);
+                match (count, rva) {
+                    (1, Some(r)) => aob_found.push((idx, r)),
+                    (0, _) => diagnostics.push(Diag::MissingInImage {
+                        label: images[idx].label.clone(),
+                    }),
+                    (n, _) if n > 1 => diagnostics.push(Diag::AmbiguousInImage {
+                        label: images[idx].label.clone(),
+                        count: n,
+                    }),
+                    _ => {}
+                }
             }
-        };
+            let Some(&(idx, r)) = aob_found.first() else {
+                return fail(diagnostics, unique_builds, dup_groups);
+            };
+            (idx, r, Some(sig.mask))
+        }
+        TargetSpec::Ref { image, rva } => {
+            if *image >= images.len() {
+                diagnostics.push(Diag::BuildFailed);
+                return fail(diagnostics, unique_builds, dup_groups);
+            }
+            // map to the representative of its dup group
+            let ref_idx = required
+                .iter()
+                .copied()
+                .find(|&r| images[r].code_hash == images[*image].code_hash)
+                .unwrap_or(*image);
+            (ref_idx, *rva, None)
+        }
+    };
 
-    let target_abs = images[ref_idx].base + ref_rva as usize;
-    let mut pool: Vec<SigCandidate> = Vec::new();
-    let mut rejected: Vec<SigCandidate> = Vec::new();
-
+    // Every place the signature could be taken from: the target's own bytes, then the code that refers to
+    // it. All of them are searched for together, since one pass over a build answers for any number.
+    const MAX_SITES: usize = 24;
+    let ref_img = &images[ref_idx];
+    let window = |rva: u64, suffix, anchor| Window::new(ref_img, rva, suffix, anchor, None, opts);
     progress(SigStage::ScanningDirect);
-    let (cand, rej) = candidate_at(
-        images,
-        &caches,
-        &required,
-        ref_idx,
+    let mut windows = vec![Window::new(
+        ref_img,
         ref_rva,
         Suffix::None,
-        seed_mask.as_deref(),
         Anchor::Direct,
-        any_packed,
+        seed_mask.as_deref(),
         opts,
-    );
-    pool.extend(cand);
-    rejected.extend(rej);
-
+    )];
     progress(SigStage::ScanningCallJmp);
-    for (want_call, suffix) in [(true, Suffix::Call), (false, Suffix::Jmp)] {
-        for site in branch_sites(
-            images[ref_idx].base,
-            cache_of(ref_idx),
-            target_abs,
-            arch,
-            want_call,
-            24,
-        ) {
-            let (cand, rej) = candidate_at(
-                images,
-                &caches,
-                &required,
-                ref_idx,
-                site,
-                suffix,
-                None,
-                Anchor::Branch,
-                any_packed,
-                opts,
-            );
-            pool.extend(cand);
-            rejected.extend(rej);
-        }
-    }
-
+    let sites = reference_sites(ref_img, ref_img.base + ref_rva as usize, MAX_SITES);
+    windows.extend(
+        sites
+            .calls
+            .iter()
+            .map(|&at| window(at, Suffix::Call, Anchor::Branch)),
+    );
+    windows.extend(
+        sites
+            .jumps
+            .iter()
+            .map(|&at| window(at, Suffix::Jmp, Anchor::Branch)),
+    );
+    windows.extend(
+        sites
+            .pointers
+            .iter()
+            .map(|&(at, rip)| window(at, Suffix::Ptr, Anchor::Ptr { rip })),
+    );
     progress(SigStage::ScanningPtr);
-    for (site, rip) in ptr_sites(
-        images[ref_idx].base,
-        cache_of(ref_idx),
-        target_abs,
-        arch,
-        24,
-    ) {
-        let (cand, rej) = candidate_at(
-            images,
-            &caches,
-            &required,
-            ref_idx,
-            site,
-            Suffix::Ptr,
-            None,
-            Anchor::Ptr { rip },
-            any_packed,
-            opts,
-        );
-        pool.extend(cand);
-        rejected.extend(rej);
+    let mut pool: Vec<SigCandidate> = Vec::new();
+    let mut rejected: Vec<SigCandidate> = Vec::new();
+    for (found, gated) in candidates(images, &required, &windows, any_packed, opts) {
+        pool.extend(found);
+        rejected.extend(gated);
     }
 
     progress(SigStage::Scoring);
@@ -540,7 +500,7 @@ pub fn generate_with_progress(
                 }]
             }
         }
-        Some(c) => collapse_aob_ranges(images, &c.per_version, &caches),
+        Some(c) => collapse_aob_ranges(images, &c.per_version),
         None => Vec::new(),
     };
     let alternates = pool;

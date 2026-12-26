@@ -8,7 +8,7 @@
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Formatter, Instruction, NasmFormatter};
 
 use super::types::ImageInput;
-use super::{bitness, identity, imports, model, read_at, vtable};
+use super::{bitness, identity, read_at, vtable};
 
 /// One decoded instruction in the disassembly listing.
 #[derive(Clone, Debug)]
@@ -70,23 +70,20 @@ pub fn inspect_function(img: &ImageInput, rva: usize) -> FunctionInsight {
     let id = identity::fn_identity(img, entry);
 
     // Callers and callees from the decode-verified call graph.
-    let m = model::AnalysisModel::build(img);
+    let m = img.model();
     let callers: Vec<u64> = m
         .callers_of(img, entry)
         .into_iter()
         .map(|r| r as u64)
         .collect();
     let mut callees: Vec<u64> = m
-        .call_sites()
-        .filter(|&(site, _)| identity::enclosing_function(img, site) == entry)
-        .map(|(_, target)| target as u64)
+        .calls_from(img, entry)
+        .map(|target| target as u64)
         .collect();
     callees.sort_unstable();
     callees.dedup();
 
-    let imports: Vec<String> = imports::import_set(img, &imports::import_map(img), entry)
-        .into_iter()
-        .collect();
+    let imports: Vec<String> = img.imports().called_by(img, entry).into_iter().collect();
 
     let string_anchor = identity::make_string_anchor(img, entry).map(|a| match &a.also {
         Some(also) => format!("@string={} @also={also}", a.text),

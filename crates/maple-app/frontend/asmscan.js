@@ -13,6 +13,10 @@ function asmSyncTarget() {
 }
 
 async function runAsmScan() {
+  if (state.byFile) {
+    toast(t("asm.needProcess"), true);
+    return;
+  }
   const target = $("w-target").value.trim();
   if (!target) {
     toast(t("toast.enterTarget"), true);

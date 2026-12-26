@@ -1,13 +1,15 @@
 // Generation-time benchmark for the signature maker (audit F1 / PERF-3: cross-build generation was the
-// one hot path never measured). Two scenarios on a synthetic, decodable code module of realistic-ish
+// one hot path never measured). What generation finds out about an image is kept with it for the next
+// target, so each scenario is measured both ways: `cold` on images seen for the first time, `warm` on
+// ones a previous run has been over. Two scenarios on a synthetic, decodable code module of realistic-ish
 // size: the cheap single-build byte path, and the expensive relocation path where the byte signature
 // cannot be hardened across a recompile so the anchor scans (string/encoding/vtable/imports) run over
 // the whole code section. Real client .text is ~7-12 MiB; cost is linear in code size, so the 256 KiB /
-// 1 MiB points extrapolate. This is the control the shared-analysis-model work (Phase 2) must beat.
+// 1 MiB points extrapolate.
 
 use std::hint::black_box;
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use maple_core::Arch;
 use maple_core::memory::{BufferSource, Region};
 use maple_core::sigmaker::{ImageInput, SigOptions, TargetSpec, generate};
@@ -67,6 +69,7 @@ fn image<'a>(
         packed: false,
         pack_reasons: Vec::new(),
         reloc: None,
+        index: Default::default(),
     }
 }
 
@@ -105,24 +108,26 @@ fn bench(c: &mut Criterion) {
 
         let mut group = c.benchmark_group("generate");
         group.sample_size(20);
-        group.bench_function(format!("byte_path_{kib}kib"), |b| {
-            b.iter(|| {
-                black_box(generate(
-                    black_box(&one),
-                    black_box(&spec),
-                    black_box(&opts),
-                ))
+        for (name, images) in [("byte_path", &one[..]), ("relocation", &two[..])] {
+            group.bench_function(format!("{name}_{kib}kib_cold"), |b| {
+                b.iter_batched(
+                    || {
+                        images
+                            .iter()
+                            .map(|img| ImageInput {
+                                index: Default::default(),
+                                ..img.clone()
+                            })
+                            .collect::<Vec<_>>()
+                    },
+                    |fresh| black_box(generate(&fresh, black_box(&spec), &opts)),
+                    BatchSize::LargeInput,
+                );
             });
-        });
-        group.bench_function(format!("relocation_{kib}kib"), |b| {
-            b.iter(|| {
-                black_box(generate(
-                    black_box(&two),
-                    black_box(&spec),
-                    black_box(&opts),
-                ))
+            group.bench_function(format!("{name}_{kib}kib_warm"), |b| {
+                b.iter(|| black_box(generate(black_box(images), black_box(&spec), &opts)));
             });
-        });
+        }
         group.finish();
     }
 }

@@ -1,4 +1,6 @@
-use crate::domain::{ExpectedHits, ResolvePlan, ResolverSpec, SectionKind, StringAnchor};
+use crate::domain::{
+    ByteAnchor, ExpectedHits, ResolvePlan, ResolverSpec, SectionKind, StringAnchor,
+};
 use crate::resolver::Kind;
 use std::collections::HashMap;
 use std::path::Path;
@@ -254,6 +256,29 @@ fn parse_signature_lenient(aob: &str, line: usize, issues: &mut Vec<ParseIssue>)
     Signature { bytes, mask }
 }
 
+/// Reduce one line to its signature, accepting either a bare AOB or a whole pattern-file line
+/// (`Name = AOB @directives ; note`), so a pattern file can be pasted where signatures are expected.
+/// Returns the pattern's name when the line carried one, and the AOB with directives removed.
+///
+/// # Errors
+/// Returns a message when the line holds neither a valid AOB nor a `name = AOB` pattern.
+pub fn signature_line(line: &str) -> Result<(Option<String>, String), String> {
+    let body = line.split([';', '#']).next().unwrap_or_default().trim();
+    let (bare, _) = split_directives(body);
+    if try_signature_from_aob(&bare).is_ok() {
+        return Ok((None, bare));
+    }
+    let (name, aob, _) = split_name_aob(line).ok_or_else(|| {
+        format!(
+            "'{}' is neither a signature nor a 'name = AOB' pattern line",
+            line.trim()
+        )
+    })?;
+    let (aob, _) = split_directives(&aob);
+    try_signature_from_aob(&aob)?;
+    Ok((Some(name), aob))
+}
+
 fn strip_quotes(s: &str) -> &str {
     let b = s.as_bytes();
     if b.len() >= 2 && b[0] == b'"' && b[b.len() - 1] == b'"' {
@@ -341,10 +366,36 @@ fn build_resolve_plan(
                 plan.expected_hits =
                     ExpectedHits::from_keyword(v).ok_or_else(|| format!("invalid hits '{v}'"))?;
             }
+            "at" => {
+                let offset = parse_count(v).ok_or_else(|| format!("invalid byte offset '{v}'"))?;
+                plan.anchor = Some(ByteAnchor {
+                    offset,
+                    callee: plan.anchor.and_then(|a| a.callee),
+                });
+            }
+            "callee" => {
+                let callee =
+                    parse_count(v).ok_or_else(|| format!("invalid callee offset '{v}'"))?;
+                plan.anchor = Some(ByteAnchor {
+                    offset: plan.anchor.map_or(0, |a| a.offset),
+                    callee: Some(callee),
+                });
+            }
             other => return Err(format!("unknown directive '@{other}'")),
         }
     }
+    if plan.anchor.is_some() && plan.instruction_offset != 0 {
+        return Err("@at/@callee pick the instruction by byte offset; drop @instr".to_string());
+    }
     Ok(Some(plan))
+}
+
+fn parse_count(v: &str) -> Option<usize> {
+    let v = v.trim();
+    match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+        Some(hex) => usize::from_str_radix(hex, 16).ok(),
+        None => v.parse().ok(),
+    }
 }
 
 fn build_string_anchor(directives: &[(String, String)]) -> Option<StringAnchor> {
@@ -663,7 +714,7 @@ pub fn parse_patterns_strict(text: &str, arch: Arch) -> Result<ParsedPatterns, V
             });
         }
         let signature = Signature { bytes, mask };
-        let aob_norm = signature.to_aob();
+        let aob_norm = format!("{}{resolve:?}", signature.to_aob());
         if let Some(prev_name) = seen_sigs.get(&aob_norm) {
             issues.push(ParseIssue {
                 line: line_no,
@@ -1011,6 +1062,75 @@ mod tests {
         assert_eq!(plan.expected_hits, ExpectedHits::Unique);
         assert_eq!(plan.instruction_offset, 1);
         assert_eq!(plan.operand_index, Some(0));
+    }
+
+    #[test]
+    fn byte_anchors_parse_and_refuse_to_mix_with_instruction_counts() {
+        let parsed = parse_patterns_strict(
+            "Foo = AA BB CC DD @kind=off @at=5 @callee=0x1C @hits=agree",
+            Arch::X64,
+        )
+        .unwrap();
+        let plan = parsed.patterns[0].resolve.as_ref().unwrap();
+        assert_eq!(
+            plan.anchor,
+            Some(ByteAnchor {
+                offset: 5,
+                callee: Some(0x1C)
+            })
+        );
+        assert_eq!(plan.expected_hits, ExpectedHits::Agree);
+        let callee_only =
+            parse_patterns_strict("Foo = AA BB CC DD @kind=ptr @callee=8", Arch::X64).unwrap();
+        assert_eq!(
+            callee_only.patterns[0].resolve.as_ref().unwrap().anchor,
+            Some(ByteAnchor {
+                offset: 0,
+                callee: Some(8)
+            })
+        );
+        assert!(
+            parse_patterns_strict("Foo = AA BB CC DD @kind=off @at=2 @instr=1", Arch::X64).is_err()
+        );
+        assert!(parse_patterns_strict("Foo = AA BB CC DD @kind=off @at=x", Arch::X64).is_err());
+    }
+
+    #[test]
+    fn signature_lines_accept_bare_aobs_and_whole_pattern_lines() {
+        assert_eq!(
+            signature_line("48 8B 0D ?? ?? ?? ??").unwrap(),
+            (None, "48 8B 0D ?? ?? ?? ??".to_string())
+        );
+        assert_eq!(
+            signature_line("send_packet = 48 89 5C 24 ?? @kind=direct @at=0 ; expected 0x10")
+                .unwrap(),
+            (
+                Some("send_packet".to_string()),
+                "48 89 5C 24 ??".to_string()
+            )
+        );
+        assert_eq!(
+            signature_line("Foo: E8 ?? ?? ?? ??").unwrap(),
+            (Some("Foo".to_string()), "E8 ?? ?? ?? ??".to_string())
+        );
+        assert!(signature_line("character_fame = 89 83 ZZ").is_err());
+        assert!(signature_line("just words").is_err());
+    }
+
+    #[test]
+    fn same_bytes_read_at_different_anchors_are_not_reported_as_duplicates() {
+        let parsed = parse_patterns_strict(
+            "A = AA BB CC DD EE @kind=off @at=0\nB = AA BB CC DD EE @kind=off @at=2",
+            Arch::X64,
+        )
+        .unwrap();
+        assert_eq!(parsed.patterns.len(), 2);
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .all(|w| !w.message.contains("identical signature"))
+        );
     }
 
     #[test]

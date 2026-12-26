@@ -64,27 +64,24 @@ the matched call/vtable graph. The probe is kept so a future, RTTI-rich corpus w
 
 `cargo bench -p maple-core --bench generate`
 
-Single-build byte path vs the two-build relocation path, at two code sizes. Real client `.text` is
-~7-12 MiB; cost is linear in code size. Measured on `main` (773eefd).
+Single-build byte path vs the two-build relocation path, at two code sizes. What generation finds out
+about an image is kept with it, so each is measured on images seen for the first time (cold) and on ones a
+previous run has been over (warm).
 
-| code size | byte path | relocation path |
-|-----------|----------:|----------------:|
-| 256 KiB | 5.6 ms | 134 ms |
-| 1 MiB | 22.8 ms | 532 ms |
+| code size | byte path, cold | byte path, warm | relocation path, cold | relocation path, warm |
+|-----------|----------------:|----------------:|----------------------:|----------------------:|
+| 256 KiB | 0.26 ms | 0.07 ms | 5.8 ms | 2.1 ms |
+| 1 MiB | 0.39 ms | 0.21 ms | 7.5 ms | 2.3 ms |
 
-These supersede the original Phase 0 figures (10.1 ms / 43.0 ms for the relocation path). That table was
-measured before the Phase 4 ensemble and never refreshed, so it read the cost of the old first-success
-fallback chain (stop at the first anchor that fires, usually the string). The ensemble now runs **every**
-applicable anchor on every relocation to take the cross-anchor vote, so the relocation path costs several
-times the first-success path; the byte path is unchanged. The increase is the ensemble, not the shared
-analysis model: with the model (773eefd) the relocation path is 134 ms, and a pre-model build (6fbebd1)
-measured 128 ms, well within the noise of these pseudo-random runs.
+Before the searches were batched and spread over threads (128c103, same machine and day) the byte path took
+5.9 and 23 ms and the relocation path 115 and 438 ms. The relocation path still runs **every** applicable
+anchor on every relocation to take the cross-anchor vote, so the difference is not a cheaper decision: the
+corpus harnesses print the same results for both.
 
 The synthetic module is seeded pseudo-random decodable filler, a worst case for the per-byte (encoding
-prefilter) and linear-decode (fingerprint boundaries) scans, so this overstates real per-relocation cost
-(real `.text` decodes far more cheaply). On the real corpus the string pass alone (make_string_anchor over
-~49.7k v83 entries, each a whole-image scan) took 48s of the 72s sweep: the hot path a shared analysis
-model queried by every anchor would cut, when generation speed is the priority.
+prefilter) and linear-decode (fingerprint boundaries) scans, so this overstates the cost per byte of real
+code. On the real corpus the full set of harnesses (`cargo test --release -- --ignored`) went from over
+half an hour to 13 seconds.
 
 ## Ensemble result (Phase 4)
 
@@ -144,8 +141,5 @@ none exists on this corpus (import 1, constant 1, vtable 0 resolve across the v9
 1. Conclusive round-trip false positives stay at 0 on import/caller/vtable (the floor above).
 2. String/vtable/chain coverage at each build does not regress versus this table.
 3. The golden snapshot stays byte-stable unless a change intentionally alters output.
-4. Generation cost: the byte path stays flat and the relocation path stays at or below the ensemble
-   figures above (134 ms / 532 ms), within run-to-run noise. A change must not push it materially higher
-   without a stated reason; re-pointing the anchors to one shared, queried model is the lever that would
-   bring it down. (The original "must fall" target assumed the dead Phase 0 first-success numbers and is
-   not a regression bar against the ensemble.)
+4. Generation cost: both paths stay at or below the figures above, within run-to-run noise. A change must
+   not push them materially higher without a stated reason.

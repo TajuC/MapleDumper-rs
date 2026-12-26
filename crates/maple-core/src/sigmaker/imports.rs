@@ -15,8 +15,11 @@
 //! cross-build consistency. x86 / PE32 only.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::OnceLock;
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind, Register};
+
+use rayon::prelude::*;
 
 use super::types::ImageInput;
 use super::{bitness, read_at};
@@ -169,12 +172,53 @@ pub(super) fn import_set(
     out
 }
 
+/// The imports of one image, and which function is the only one to call a given set of them.
+pub(super) struct ImportIndex {
+    names: HashMap<usize, String>,
+    // `None` marks a set that several functions share.
+    callers: OnceLock<HashMap<Vec<String>, Option<usize>>>,
+}
+
+impl ImportIndex {
+    pub(super) fn build(img: &ImageInput) -> Self {
+        Self {
+            names: import_map(img),
+            callers: OnceLock::new(),
+        }
+    }
+
+    /// The imported API names the function at `rva` calls directly.
+    pub(super) fn called_by(&self, img: &ImageInput, rva: usize) -> BTreeSet<String> {
+        import_set(img, &self.names, rva)
+    }
+
+    fn sole_caller(&self, img: &ImageInput, names: &[String]) -> Option<usize> {
+        if self.callers.get().is_none() {
+            let sets: Vec<(usize, BTreeSet<String>)> = img
+                .model()
+                .entries()
+                .par_iter()
+                .map(|&rva| (rva, self.called_by(img, rva)))
+                .filter(|(_, set)| set.len() >= MIN_IMPORTS)
+                .collect();
+            let mut callers: HashMap<Vec<String>, Option<usize>> = HashMap::new();
+            for (rva, set) in sets {
+                callers
+                    .entry(set.into_iter().collect())
+                    .and_modify(|function| *function = None)
+                    .or_insert(Some(rva));
+            }
+            let _ = self.callers.set(callers);
+        }
+        self.callers.get()?.get(names).copied().flatten()
+    }
+}
+
 /// Build an import anchor for the function at `rva`: the set of imports it calls directly, if it is
 /// distinctive enough ([`MIN_IMPORTS`]). Uniqueness is validated at resolve time. x86 only.
 #[must_use]
 pub(super) fn make_import_anchor(img: &ImageInput, rva: usize) -> Option<ImportAnchor> {
-    let map = import_map(img);
-    let set = import_set(img, &map, rva);
+    let set = img.imports().called_by(img, rva);
     (set.len() >= MIN_IMPORTS).then(|| ImportAnchor {
         names: set.into_iter().collect(),
     })
@@ -184,19 +228,7 @@ pub(super) fn make_import_anchor(img: &ImageInput, rva: usize) -> Option<ImportA
 /// `None` if no function matches or more than one does (an ambiguous anchor declines rather than guess).
 #[must_use]
 pub(super) fn resolve_import_anchor(img: &ImageInput, anchor: &ImportAnchor) -> Option<usize> {
-    let map = import_map(img);
-    let want: BTreeSet<&str> = anchor.names.iter().map(String::as_str).collect();
-    let mut found = None;
-    for &rva in super::model::AnalysisModel::build(img).entries() {
-        let set = import_set(img, &map, rva);
-        if set.len() == want.len() && set.iter().map(String::as_str).eq(want.iter().copied()) {
-            if found.is_some() {
-                return None; // not unique
-            }
-            found = Some(rva);
-        }
-    }
-    found
+    img.imports().sole_caller(img, &anchor.names)
 }
 
 #[cfg(test)]
@@ -218,6 +250,7 @@ mod tests {
             packed: false,
             pack_reasons: Vec::new(),
             reloc: None,
+            index: Default::default(),
         }
     }
     fn img<'a>(src: &'a BufferSource, base: usize, size: usize) -> ImageInput<'a> {

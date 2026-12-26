@@ -3,8 +3,10 @@
 //! unrelated module, and leave-one-out hold-out catches a signature overfit to the builds it was trained
 //! on. Extracted from the generation core to keep the orchestrator thin (Phase 9).
 
+use rayon::prelude::*;
+
+use super::generate;
 use super::types::{HoldoutResult, ImageInput, NegativeHit, SigOptions, TargetSpec};
-use super::{CodeCache, generate};
 use crate::scanner::CompiledPattern;
 
 /// Scan a corpus of unrelated modules for `aob` and report any that contain it. Generation only proves a
@@ -20,9 +22,9 @@ pub fn negative_corpus_hits(aob: &str, negatives: &[ImageInput]) -> Vec<Negative
         return Vec::new();
     };
     negatives
-        .iter()
+        .par_iter()
         .filter_map(|img| {
-            let (count, _) = CodeCache::build(img).locate(&pat);
+            let (count, _) = img.locate(&pat);
             (count > 0).then_some(NegativeHit {
                 label: img.label.clone(),
                 count,
@@ -45,36 +47,36 @@ pub fn holdout_validate(
     if images.len() < 3 {
         return Vec::new();
     }
-    let mut out = Vec::new();
-    for i in 0..images.len() {
-        let adjusted = match spec {
-            TargetSpec::Aob(s) => TargetSpec::Aob(s.clone()),
-            TargetSpec::Ref { image, rva } => {
-                if i == *image {
-                    continue; // the reference defines the target, so it cannot be held out
-                }
-                let image = if i < *image { image - 1 } else { *image };
-                TargetSpec::Ref { image, rva: *rva }
-            }
-        };
-        let train: Vec<ImageInput> = images
-            .iter()
-            .enumerate()
-            .filter(|(j, _)| *j != i)
-            .map(|(_, img)| img.clone())
-            .collect();
-        let report = generate(&train, &adjusted, opts);
-        let matched = report.chosen.as_ref().is_some_and(|c| {
-            crate::pattern::try_signature_from_aob(&c.aob)
-                .ok()
-                .and_then(|sig| CompiledPattern::new(&sig))
-                .is_some_and(|pat| CodeCache::build(&images[i]).locate(&pat).0 == 1)
-        });
-        out.push(HoldoutResult {
-            held_out: images[i].label.clone(),
-            generated: report.chosen.is_some(),
-            matched_holdout: matched,
-        });
-    }
-    out
+    (0..images.len())
+        .into_par_iter()
+        .filter_map(|i| {
+            let adjusted = match spec {
+                TargetSpec::Aob(s) => TargetSpec::Aob(s.clone()),
+                // The reference defines the target, so it cannot be held out.
+                TargetSpec::Ref { image, .. } if i == *image => return None,
+                TargetSpec::Ref { image, rva } => TargetSpec::Ref {
+                    image: if i < *image { image - 1 } else { *image },
+                    rva: *rva,
+                },
+            };
+            let train: Vec<ImageInput> = images
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, img)| img.clone())
+                .collect();
+            let report = generate(&train, &adjusted, opts);
+            let matched = report.chosen.as_ref().is_some_and(|c| {
+                crate::pattern::try_signature_from_aob(&c.aob)
+                    .ok()
+                    .and_then(|sig| CompiledPattern::new(&sig))
+                    .is_some_and(|pat| images[i].locate(&pat).0 == 1)
+            });
+            Some(HoldoutResult {
+                held_out: images[i].label.clone(),
+                generated: report.chosen.is_some(),
+                matched_holdout: matched,
+            })
+        })
+        .collect()
 }

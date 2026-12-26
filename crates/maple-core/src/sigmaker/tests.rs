@@ -72,6 +72,7 @@ fn ensemble_attaches_a_ledger_to_a_string_relocation() {
             packed: false,
             pack_reasons: Vec::new(),
             reloc: None,
+            index: Default::default(),
         }
     }
     const B: usize = 0x40_0000;
@@ -131,11 +132,13 @@ fn relocation_anchors_fabricate_nothing_on_a_degenerate_x64_image() {
         packed: false,
         pack_reasons: Vec::new(),
         reloc: None,
+        index: Default::default(),
     };
     assert!(vtable::make_vtable_anchor(&img, 0x1000).is_none());
     assert!(imports::make_import_anchor(&img, 0x1000).is_none());
     assert!(callers::make_caller_anchor(&img, 0x1000).is_none());
-    assert!(encoding::best_encoding_match(&img, &[1, 2, 3]).is_none());
+    let reference = encoding::Reference::new(&img, 0x1000);
+    assert!(encoding::best_encoding_match(&img, &reference).is_none());
     assert!(make_string_anchor(&img, 0x1000).is_none());
 }
 
@@ -163,6 +166,7 @@ fn relocate_path_bridges_a_hop_through_an_intermediate_build() {
             packed: false,
             pack_reasons: Vec::new(),
             reloc: None,
+            index: Default::default(),
         }
     }
     let images = vec![mk(0x1000, &m0), mk(0x2000, &m1), mk(0x3000, &m2)];
@@ -288,6 +292,7 @@ fn img<'a>(label: &str, src: &'a BufferSource, base: usize, size: usize) -> Imag
         packed: false,
         pack_reasons: Vec::new(),
         reloc: None,
+        index: Default::default(),
     }
 }
 
@@ -323,7 +328,7 @@ fn collapse_aob_ranges_groups_builds_until_the_bytes_break() {
         pv("B", 0x20, "DE AD BE EF"),
         pv("C", 0x30, "CA FE BA BE"),
     ];
-    let ranges = collapse_aob_ranges(&images, &per_version, &[]);
+    let ranges = collapse_aob_ranges(&images, &per_version);
     assert_eq!(ranges.len(), 2, "two ranges: A..B then C");
     assert_eq!(ranges[0].labels, ["A", "B"]);
     assert_eq!(ranges[0].aob, "DE AD BE EF");
@@ -357,7 +362,7 @@ fn collapse_aob_ranges_breaks_on_an_unreached_build() {
             aob: None,
         },
     ];
-    let ranges = collapse_aob_ranges(&images, &per_version, &[]);
+    let ranges = collapse_aob_ranges(&images, &per_version);
     assert_eq!(ranges.len(), 1, "only the reached build forms a range");
     assert_eq!(ranges[0].labels, ["A"]);
 }
@@ -559,6 +564,7 @@ fn string_anchor_locates_a_function_by_its_string() {
         packed: false,
         pack_reasons: Vec::new(),
         reloc: None,
+        index: Default::default(),
     };
     let anchor = make_string_anchor(&input, 0x100).expect("a string anchor");
     assert_eq!(anchor.text, "MapleStory");
@@ -608,6 +614,7 @@ fn string_anchor_collapses_repeats_to_the_x86_entry() {
         packed: false,
         pack_reasons: Vec::new(),
         reloc: None,
+        index: Default::default(),
     };
     let anchor = make_string_anchor(&input, 0x110).expect("a string anchor");
     assert_eq!(resolve_string_anchor(&input, &anchor), Some(0x100));
@@ -653,6 +660,7 @@ fn string_anchor_uses_a_pair_when_each_string_is_shared() {
         packed: false,
         pack_reasons: Vec::new(),
         reloc: None,
+        index: Default::default(),
     };
     // neither string alone is unique, but only F1 references both
     let anchor = make_string_anchor(&input, 0x103).expect("a paired anchor");
@@ -705,6 +713,7 @@ fn string_anchor_fallback_when_byte_aob_only_matches_one_build() {
             packed: false,
             pack_reasons: Vec::new(),
             reloc: None,
+            index: Default::default(),
         }
     }
     let images = [
@@ -770,6 +779,7 @@ fn string_img(src: &BufferSource, hash: u64) -> ImageInput<'_> {
         packed: false,
         pack_reasons: Vec::new(),
         reloc: None,
+        index: Default::default(),
     }
 }
 
@@ -820,7 +830,7 @@ fn single_build_aob_mints_a_unique_operand_masked_pattern() {
     let sig = crate::pattern::try_signature_from_aob(&aob).unwrap();
     let pat = CompiledPattern::new(&sig).unwrap();
     assert_eq!(
-        CodeCache::build(&image).locate(&pat).0,
+        image.locate(&pat).0,
         1,
         "the minted AOB must be unique in the build"
     );
@@ -866,7 +876,7 @@ fn string_anchor_mints_a_fresh_per_build_aob_when_bytes_differ() {
     let unique_in = |aob: &str, src: &BufferSource| {
         let sig = crate::pattern::try_signature_from_aob(aob).unwrap();
         let pat = CompiledPattern::new(&sig).unwrap();
-        CodeCache::build(&string_img(src, 9)).locate(&pat).0
+        string_img(src, 9).locate(&pat).0
     };
     assert_eq!(unique_in(&aob_a, &sa), 1, "A's AOB matches A uniquely");
     assert_eq!(unique_in(&aob_b, &sb), 1, "B's AOB matches B uniquely");
@@ -898,6 +908,7 @@ fn x86_img<'a>(
         packed: false,
         pack_reasons: Vec::new(),
         reloc: None,
+        index: Default::default(),
     }
 }
 
@@ -1199,6 +1210,7 @@ fn branch_target_outside_code_is_downgraded() {
         packed: false,
         pack_reasons: Vec::new(),
         reloc: None,
+        index: Default::default(),
     };
     let report = generate(
         &[input],
@@ -1261,6 +1273,7 @@ fn custom_img<'a>(
         packed: false,
         pack_reasons: Vec::new(),
         reloc: None,
+        index: Default::default(),
     }
 }
 
@@ -1570,6 +1583,7 @@ fn fp_input<'a>(label: &str, src: &'a BufferSource, hash: u64) -> ImageInput<'a>
         packed: false,
         pack_reasons: Vec::new(),
         reloc: None,
+        index: Default::default(),
     }
 }
 

@@ -2,11 +2,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use maple_core::output::{export, offsets_header};
-use maple_core::{BuildStamp, FindingStatus, ScanResult, arch_mismatch};
+use maple_core::pattern::Pattern;
+use maple_core::{
+    Arch, BuildStamp, FileImage, FindingStatus, MemorySource, Region, ScanResult, arch_mismatch,
+};
 
 use crate::attach::attach_target;
 use crate::cli::ScanArgs;
-use crate::config::{Config, resolve_arch, resolve_attach, resolve_patterns, resolve_strict};
+use crate::config::{
+    Config, parse_arch, resolve_arch, resolve_attach, resolve_patterns, resolve_strict,
+};
 use crate::exit::{CliError, ExitKind, scan_exit_kind};
 use crate::json::scan_json;
 use crate::patterns::require_patterns;
@@ -55,52 +60,136 @@ fn write_outputs(
     Ok(())
 }
 
-pub(crate) fn cmd_scan(a: ScanArgs, cfg: &Config) -> Result<ExitKind, CliError> {
-    let json = a.json;
-    let arch = resolve_arch(a.arch.as_deref(), cfg)?;
-    let patterns_path = resolve_patterns(a.patterns.as_ref(), cfg);
-    let out = a
-        .out
-        .clone()
-        .or_else(|| cfg.out.clone())
-        .unwrap_or_else(|| PathBuf::from("."));
-    let strict = resolve_strict(a.lenient, cfg);
-    let patterns = require_patterns(&patterns_path, arch, strict, json)?;
+struct Scanned {
+    result: ScanResult,
+    module: String,
+    base: u64,
+    stamp: BuildStamp,
+}
 
+struct Layout {
+    base: usize,
+    size: usize,
+    regions: Vec<Region>,
+    code_regions: Vec<Region>,
+}
+
+fn scan_source<S: MemorySource + Sync>(
+    source: &S,
+    layout: &Layout,
+    patterns: &[Pattern],
+    arch: Arch,
+    json: bool,
+) -> (ScanResult, BuildStamp) {
+    if !json {
+        println!("[+] scanning {} regions", layout.regions.len());
+    }
+    maple_core::scan_live_stamped(
+        source,
+        layout.base,
+        layout.size,
+        &layout.regions,
+        &layout.code_regions,
+        patterns,
+        arch,
+        None,
+    )
+}
+
+fn scan_file(path: &Path, a: &ScanArgs, cfg: &Config, json: bool) -> Result<Scanned, CliError> {
+    let img = FileImage::open(path).map_err(|e| {
+        CliError::new(
+            ExitKind::InvalidInput,
+            format!("open {}: {e}", path.display()),
+        )
+    })?;
+    let arch = match a.arch.as_deref() {
+        Some(s) => parse_arch(s)?,
+        None => cfg.arch.unwrap_or(img.arch()),
+    };
+    let module = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    if let Some(msg) = arch_mismatch(arch, Some(img.arch()), &module) {
+        return Err(CliError::new(ExitKind::InvalidInput, msg));
+    }
+    let patterns = load_patterns(a, cfg, arch, json)?;
+    let layout = Layout {
+        base: img.base(),
+        size: img.size(),
+        regions: img.regions(),
+        code_regions: img.code_regions(),
+    };
+    let (result, stamp) = scan_source(&img, &layout, &patterns, arch, json);
+    Ok(Scanned {
+        result,
+        module,
+        base: img.base() as u64,
+        stamp,
+    })
+}
+
+fn scan_process(a: &ScanArgs, cfg: &Config, json: bool) -> Result<Scanned, CliError> {
+    let arch = resolve_arch(a.arch.as_deref(), cfg)?;
+    let patterns = load_patterns(a, cfg, arch, json)?;
     let at = resolve_attach(&a.attach, cfg);
     let cancel = AtomicBool::new(false);
     let target = attach_target(&at, &cancel, json)?;
     if let Some(msg) = arch_mismatch(arch, target.module_arch(), &at.module) {
         return Err(CliError::new(ExitKind::InvalidInput, msg));
     }
-
-    let regions = target.regions();
-    // The module's executable regions, used both to validate a pattern's `@section` expectation
-    // during the scan and to fingerprint the build below; enumerated once and reused.
-    let code_regions = target.code_regions();
-    if !json {
-        println!("[+] scanning {} regions", regions.len());
-    }
-    let result = maple_core::scan_live(
-        &target,
-        target.module.base,
-        target.module.size,
-        &regions,
-        &code_regions,
-        &patterns,
-        arch,
-        None,
-    );
-
-    let mut stamp = BuildStamp::capture(&target, target.module.base, &code_regions);
+    let layout = Layout {
+        base: target.module.base,
+        size: target.module.size,
+        regions: target.regions(),
+        code_regions: target.code_regions(),
+    };
+    let (result, mut stamp) = scan_source(&target, &layout, &patterns, arch, json);
     stamp.version = target.file_version();
+    Ok(Scanned {
+        result,
+        module: at.module,
+        base: target.module.base as u64,
+        stamp,
+    })
+}
+
+fn load_patterns(
+    a: &ScanArgs,
+    cfg: &Config,
+    arch: Arch,
+    json: bool,
+) -> Result<Vec<Pattern>, CliError> {
+    let path = resolve_patterns(a.patterns.as_ref(), cfg);
+    Ok(require_patterns(
+        &path,
+        arch,
+        resolve_strict(a.lenient, cfg),
+        json,
+    )?)
+}
+
+pub(crate) fn cmd_scan(a: ScanArgs, cfg: &Config) -> Result<ExitKind, CliError> {
+    let json = a.json;
+    let out = a
+        .out
+        .clone()
+        .or_else(|| cfg.out.clone())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let Scanned {
+        result,
+        module,
+        base,
+        stamp,
+    } = match a.file.as_deref() {
+        Some(path) => scan_file(path, &a, cfg, json)?,
+        None => scan_process(&a, cfg, json)?,
+    };
 
     if json {
         // stdout is the JSON document only; everything else this command logged went to stderr.
-        println!(
-            "{}",
-            scan_json(&result, &at.module, target.module.base as u64, &stamp)?
-        );
+        println!("{}", scan_json(&result, &module, base, &stamp)?);
     } else {
         println!();
         println!("[+] found {}", result.found.len());
@@ -155,8 +244,8 @@ pub(crate) fn cmd_scan(a: ScanArgs, cfg: &Config) -> Result<ExitKind, CliError> 
         a.ce,
         !a.no_offsets,
         &result,
-        &at.module,
-        target.module.base as u64,
+        &module,
+        base,
         Some(&stamp),
         json,
     )?;

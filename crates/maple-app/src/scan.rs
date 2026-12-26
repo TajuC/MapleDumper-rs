@@ -1,6 +1,7 @@
 //! The process-scan feature: parse a pattern list, attach to the target, scan
 //! its memory, persist the run to history, and cache it for export.
 
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -8,7 +9,8 @@ use std::time::{Duration, Instant};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use maple_core::{Arch, BuildStamp, Kind};
+use maple_core::pattern::Pattern;
+use maple_core::{Arch, FileImage, Kind, MemorySource, Region};
 
 use crate::history;
 use crate::jobs::JobId;
@@ -90,7 +92,6 @@ pub fn engine_version() -> String {
 
 /// A stable BLAKE3 of the pattern set, order-independent, so a saved scan records exactly which
 /// patterns produced it. Each pattern contributes its name and its AOB (or string-anchor form).
-#[cfg(windows)]
 fn pattern_set_hash(patterns: &[maple_core::pattern::Pattern]) -> String {
     let mut parts: Vec<String> = patterns
         .iter()
@@ -155,16 +156,104 @@ pub fn parse_patterns_text(text: String, arch: String) -> PatternParseView {
     PatternParseView { patterns, warnings }
 }
 
-#[cfg(windows)]
+struct ScanJob<'a> {
+    cancel: &'a AtomicBool,
+    last: &'a Mutex<Option<LastScan>>,
+    db: &'a Mutex<Connection>,
+    arch: Arch,
+    code_only: bool,
+    patterns: Vec<Pattern>,
+    parse_warnings: Vec<String>,
+    started: Instant,
+}
+
+struct OpenModule<'a, S> {
+    source: &'a S,
+    name: String,
+    base: usize,
+    size: usize,
+    regions: Vec<Region>,
+    code_regions: Vec<Region>,
+    version: Option<String>,
+    attach_ms: u128,
+}
+
+fn request_patterns(text: &str, arch: Arch) -> Result<(Vec<Pattern>, Vec<String>), String> {
+    let parsed = maple_core::pattern::parse_patterns_strict(text, arch).map_err(|issues| {
+        let detail = issues
+            .iter()
+            .filter(|i| i.severity == maple_core::pattern::ParseSeverity::Error)
+            .map(|i| format!("line {}: {}", i.line, i.message))
+            .collect::<Vec<_>>()
+            .join("; ");
+        format!("pattern errors: {detail}")
+    })?;
+    // These were previously dropped on the floor; surface them so a weak or suffix-derived
+    // pattern is visible to the user instead of silently accepted.
+    let warnings = parsed
+        .warnings
+        .iter()
+        .map(|w| format!("pattern line {}: {}", w.line, w.message))
+        .collect();
+    if parsed.patterns.is_empty() {
+        return Err("no patterns to scan; the pattern list is empty".to_string());
+    }
+    Ok((parsed.patterns, warnings))
+}
+
 fn run_scan(
     cancel: &AtomicBool,
     last: &Mutex<Option<LastScan>>,
     db: &Mutex<Connection>,
     req: ScanRequest,
 ) -> Result<ScanReport, String> {
+    let arch = arch_of(&req.arch)?;
+    let (patterns, parse_warnings) = request_patterns(&req.patterns, arch)?;
+    let job = ScanJob {
+        cancel,
+        last,
+        db,
+        arch,
+        code_only: req.code_only,
+        patterns,
+        parse_warnings,
+        started: Instant::now(),
+    };
+    if req.locator.eq_ignore_ascii_case("file") {
+        scan_file(job, &req)
+    } else {
+        scan_process(job, &req)
+    }
+}
+
+fn scan_file(job: ScanJob<'_>, req: &ScanRequest) -> Result<ScanReport, String> {
+    let path = Path::new(req.target.trim());
+    let img = FileImage::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    if let Some(msg) = maple_core::arch_mismatch(job.arch, Some(img.arch()), &name) {
+        return Err(msg);
+    }
+    let attach_ms = job.started.elapsed().as_millis();
+    let module = OpenModule {
+        source: &img,
+        name,
+        base: img.base(),
+        size: img.size(),
+        regions: img.regions(),
+        code_regions: img.code_regions(),
+        version: None,
+        attach_ms,
+    };
+    scan_module(job, module)
+}
+
+#[cfg(windows)]
+fn scan_process(job: ScanJob<'_>, req: &ScanRequest) -> Result<ScanReport, String> {
     use maple_core::{AttachOptions, Locator, Target};
 
-    let arch = arch_of(&req.arch)?;
     let locator = if req.locator.eq_ignore_ascii_case("class") {
         Locator::Class(req.target.clone())
     } else {
@@ -175,72 +264,16 @@ fn run_scan(
         timeout: req.timeout_secs.map(Duration::from_secs),
         poll: Duration::from_millis(300),
     };
-
-    let (patterns, parse_warnings) =
-        match maple_core::pattern::parse_patterns_strict(&req.patterns, arch) {
-            Ok(parsed) => {
-                // These were previously dropped on the floor; surface them so a weak or suffix-derived
-                // pattern is visible to the user instead of silently accepted.
-                let warns = parsed
-                    .warnings
-                    .iter()
-                    .map(|w| format!("pattern line {}: {}", w.line, w.message))
-                    .collect::<Vec<_>>();
-                (parsed.patterns, warns)
-            }
-            Err(issues) => {
-                let detail = issues
-                    .iter()
-                    .filter(|i| i.severity == maple_core::pattern::ParseSeverity::Error)
-                    .map(|i| format!("line {}: {}", i.line, i.message))
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                return Err(format!("pattern errors: {detail}"));
-            }
-        };
-    if patterns.is_empty() {
-        return Err("no patterns to scan; the pattern list is empty".to_string());
-    }
-
-    let started = Instant::now();
-    let target = Target::attach(&locator, &req.module, &opts, cancel).map_err(|e| e.to_string())?;
-    let attach_ms = started.elapsed().as_millis();
+    let target =
+        Target::attach(&locator, &req.module, &opts, job.cancel).map_err(|e| e.to_string())?;
+    let attach_ms = job.started.elapsed().as_millis();
     // Fail clearly on a definite architecture mismatch instead of silently scanning the wrong
     // bitness and reporting everything "not found". One shared message, so the CLI and app agree.
-    if let Some(msg) = maple_core::arch_mismatch(arch, target.module_arch(), req.module.trim()) {
+    if let Some(msg) = maple_core::arch_mismatch(job.arch, target.module_arch(), req.module.trim())
+    {
         return Err(msg);
     }
-    let module_base = target.module.base as u64;
-    // The module's executable regions, enumerated once and reused: as the scan set when
-    // `code_only`, as the `@section` validation set always, and for the build fingerprint below.
-    let code_regions = target.code_regions();
-    let regions = if req.code_only {
-        code_regions.clone()
-    } else {
-        target.regions()
-    };
-    let bytes_scanned: u64 = regions.iter().map(|r| r.size as u64).sum();
-    let region_count = regions.len();
-    let scan_started = Instant::now();
-    let result = maple_core::scan_live(
-        &target,
-        target.module.base,
-        target.module.size,
-        &regions,
-        &code_regions,
-        &patterns,
-        arch,
-        Some(cancel),
-    );
-    let scan_ms = scan_started.elapsed().as_millis();
-    // The cancel token now reaches the engine, so a Stop mid-scan genuinely halts the reads. Report
-    // it as cancelled rather than persisting and returning a half-finished run that looks complete.
-    if cancel.load(Ordering::Relaxed) {
-        return Err("scan cancelled".to_string());
-    }
-    let elapsed_ms = started.elapsed().as_millis();
-
-    let module_name = {
+    let name = {
         let m = req.module.trim();
         if m.is_empty() {
             req.target.trim().to_string()
@@ -248,11 +281,64 @@ fn run_scan(
             m.to_string()
         }
     };
+    let module = OpenModule {
+        source: &target,
+        name,
+        base: target.module.base,
+        size: target.module.size,
+        regions: target.regions(),
+        code_regions: target.code_regions(),
+        version: target.file_version(),
+        attach_ms,
+    };
+    scan_module(job, module)
+}
+
+#[cfg(not(windows))]
+fn scan_process(_job: ScanJob<'_>, _req: &ScanRequest) -> Result<ScanReport, String> {
+    Err("process scanning is only available on Windows; scan a client file instead".to_string())
+}
+
+fn scan_module<S: MemorySource + Sync>(
+    job: ScanJob<'_>,
+    m: OpenModule<'_, S>,
+) -> Result<ScanReport, String> {
+    let arch = job.arch;
+    let module_base = m.base as u64;
+    let attach_ms = m.attach_ms;
+    // The module's executable regions are the scan set when `code_only`, and always the `@section`
+    // validation set and the build fingerprint input.
+    let regions = if job.code_only {
+        m.code_regions.clone()
+    } else {
+        m.regions.clone()
+    };
+    let bytes_scanned: u64 = regions.iter().map(|r| r.size as u64).sum();
+    let region_count = regions.len();
+    let scan_started = Instant::now();
+    let (result, mut stamp) = maple_core::scan_live_stamped(
+        m.source,
+        m.base,
+        m.size,
+        &regions,
+        &m.code_regions,
+        &job.patterns,
+        arch,
+        Some(job.cancel),
+    );
+    let scan_ms = scan_started.elapsed().as_millis();
+    // The cancel token now reaches the engine, so a Stop mid-scan genuinely halts the reads. Report
+    // it as cancelled rather than persisting and returning a half-finished run that looks complete.
+    if job.cancel.load(Ordering::Relaxed) {
+        return Err("scan cancelled".to_string());
+    }
+    let elapsed_ms = job.started.elapsed().as_millis();
+    let module_name = m.name.clone();
 
     let rows = result
         .rows
         .iter()
-        .zip(patterns.iter())
+        .zip(job.patterns.iter())
         .map(|(r, p)| {
             let (kind, _) = Kind::classify(&p.name);
             RowView {
@@ -273,10 +359,9 @@ fn run_scan(
         })
         .collect();
 
-    let mut stamp = BuildStamp::capture(&target, target.module.base, &code_regions);
-    stamp.version = target.file_version();
+    stamp.version = m.version;
 
-    let module_addr = target.module.base;
+    let module_addr = m.base;
     let regions_detail: Vec<RegionView> = regions
         .iter()
         .map(|reg| {
@@ -318,7 +403,8 @@ fn run_scan(
         build_version: stamp.version.clone(),
         // Start with the parse-time advisories and the scan-time advisories (partial reads, @hits
         // expectation violations); a later history-save failure appends to the same channel.
-        warnings: parse_warnings
+        warnings: job
+            .parse_warnings
             .into_iter()
             .chain(result.warnings.iter().cloned())
             .collect(),
@@ -332,7 +418,7 @@ fn run_scan(
                 None
             } else {
                 r.value
-                    .and_then(|v| read_window(&target, target.module.base + v as usize, 24))
+                    .and_then(|v| read_window(m.source, m.base + v as usize, 24))
             };
             history::NewFinding {
                 name: r.name.clone(),
@@ -379,8 +465,8 @@ fn run_scan(
         not_found: result.not_found.len() as i64,
         total_matches: result.total_matches as i64,
         scan_ms: scan_ms as i64,
-        module_size: target.module.size as i64,
-        pattern_set_hash: pattern_set_hash(&patterns),
+        module_size: m.size as i64,
+        pattern_set_hash: pattern_set_hash(&job.patterns),
         scanner_version: maple_core::VERSION.to_string(),
         read_gaps: if result.read_gaps.is_empty() {
             None
@@ -389,7 +475,7 @@ fn run_scan(
         },
     };
     {
-        let mut conn = crate::state::lock_db(db);
+        let mut conn = crate::state::lock_db(job.db);
         if let Err(e) = history::insert_scan(&mut conn, &record, &new_findings) {
             // Surface the failure to the user instead of only logging it: the scan still produced
             // results, but it was not persisted to history, and silently dropping that reads as a
@@ -401,7 +487,8 @@ fn run_scan(
         }
     }
 
-    let mut guard = last
+    let mut guard = job
+        .last
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     *guard = Some(LastScan {
@@ -412,16 +499,6 @@ fn run_scan(
     });
 
     Ok(report)
-}
-
-#[cfg(not(windows))]
-fn run_scan(
-    _cancel: &AtomicBool,
-    _last: &Mutex<Option<LastScan>>,
-    _db: &Mutex<Connection>,
-    _req: ScanRequest,
-) -> Result<ScanReport, String> {
-    Err("process scanning is only available on Windows".to_string())
 }
 
 #[tauri::command]

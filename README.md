@@ -64,11 +64,11 @@ Windows). Or build from source (see [Build](#build)).
 
 **Engine (`maple-core`)**
 
-- Read/scan pipeline. A few reader threads stream the target's memory in parallel into a bounded
-  channel while the rayon thread pool scans each block as it lands, so reading and scanning overlap.
-  Work units are kept small (256 KiB) so the scan spreads evenly across every core.
-- AVX2 masked matcher that anchors each pattern on its rarest fixed byte (a static frequency table),
-  with a scalar fallback selected at runtime.
+- One pass over the code. A few readers bring in the target's memory block by block while the rest of
+  the thread pool scans each block, and fingerprints the build from it, as it lands. Blocks are small
+  (128 KiB), so the work spreads evenly and stays in each core's cache.
+- AVX2 masked matcher that anchors a pattern on its two rarest fixed bytes and checks a whole pattern
+  file in a single pass, with a scalar fallback selected at runtime.
 - Scans executable regions only by default, with a one-switch fallback to the full module, so a live
   dump reads far fewer bytes.
 - Wait-and-attach. Point it at a process that is not running yet and it polls, then attaches the
@@ -222,7 +222,8 @@ rest. Relocation is x86 / PE32.
 
 Launch `maple-app.exe`. In the Workspace view:
 
-1. Enter the target process (for example `MapleStory.exe`) and the module to scan.
+1. Enter the target process (for example `MapleStory.exe`) and the module to scan, or turn on
+   **Scan a file** and pick a client binary to scan it on disk without running it.
 2. Pick the architecture. Leave **Wait for target** on to attach the moment the process starts, or
    switch to **Find by window class** to locate it by class instead of name. **Code regions only**
    (on by default) scans executable memory; turn it off to scan the whole module.
@@ -239,7 +240,7 @@ blur or the showcase randomizer in Settings.
 ```
 mapledumper <command> [options]      ( --config <file> is accepted on any command )
 
-  scan      attach to a process and dump offsets from a pattern file
+  scan      dump offsets from a pattern file, from a running process or a client file
   lint      check a pattern file for weak signatures
   diff      compare two saved dumps and report what moved
   asm       scan a live process by assembly instructions
@@ -258,6 +259,7 @@ scan / profile share the attach and pattern options:
   --timeout <secs>   give up waiting after this many seconds
   --lenient          accept malformed pattern lines instead of failing
 scan also takes:
+  --file <exe>       scan a client binary on disk instead of attaching (arch defaults to the file's)
   --out <dir>        output directory (default: .)
   --ce               write update.txt as a Cheat Engine table
   --no-offsets       do not write offsets.h
@@ -287,6 +289,9 @@ mapledumper help <command>   prints the full options for one command.
 
 ```
 mapledumper scan --process MapleStory.exe --patterns patterns.txt --out .
+
+# the same pattern file against a client binary on disk, no running game needed
+mapledumper scan --file MapleStory.exe --patterns patterns.txt --out .
 
 # check signature quality without attaching to anything
 mapledumper lint --patterns patterns.txt
@@ -397,11 +402,24 @@ CUserLocal = 48 8B 0D ?? ?? ?? ?? @kind=ptr @section=code @hits=unique
 |-------------|---------------------------------------|---------|
 | `@kind`     | `ptr`, `call`, `off`, `hdr`, `direct` | The resolver kind, overriding any suffix. Drives resolution. |
 | `@section`  | `code`, `data`, `rodata`, `import`    | The section the resolved target must land in. Enforced on a live scan: a target that lands in the wrong kind of memory is reported as a failure, not a clean find. |
-| `@hits`     | `unique`, `any`, `>=N`                | How many matches the pattern should produce. |
+| `@hits`     | `unique`, `any`, `>=N`, `agree`       | How many matches the pattern should produce. `agree` accepts several matches when every one resolves to the same value. |
 | `@instr`    | a number                              | Which decoded instruction in the match window to resolve from. |
+| `@at`       | a byte offset (decimal or `0x`)       | Resolve the instruction that starts this many bytes into the match. Use instead of `@instr`. |
+| `@callee`   | a byte offset (decimal or `0x`)       | Follow the `call`/`jmp` at `@at` and resolve the instruction this many bytes into its target. |
 | `@operand`  | a number                              | Which operand of that instruction to read. |
 
 See [examples/patterns.sample.txt](examples/patterns.sample.txt) for a worked example.
+
+`@at` counts bytes, not instructions, so it still lands on the right instruction when a signature
+starts in the middle of one. An anchored pattern is strict: if the instruction at that byte does not
+carry the operand the resolver needs, the pattern fails instead of reading a neighbouring
+instruction. With `@callee` the value comes from inside the called function, which is how a global
+or struct offset that only a helper touches is reached:
+
+```
+HelperGlobal = E8 ?? ?? ?? ?? 48 8B D8 48 85 C0 74 ?? @kind=ptr @at=0 @callee=4
+FieldOffset = 48 8B 8E ?? ?? ?? ?? 48 85 C9 74 ?? @kind=off @at=0 @hits=agree
+```
 
 A live process exposes page protection but not its on-disk section table, so `@section` is enforced
 at the granularity that protection allows: `code` requires the resolved target to land in an
@@ -451,7 +469,7 @@ flowchart TB
     subgraph CORE["maple-core (one engine, both shells delegate to it)"]
         SRC["memory sources: process.rs (live, Windows), fileimage.rs (PE on disk)"]
         PAT["pattern.rs: grammar and parser"]
-        SCAN["scanner.rs: AVX2/scalar masked matcher, multi-pattern index"]
+        SCAN["scanner/: AVX2/scalar masked matcher, multi-pattern index"]
         RES["resolver.rs: decode-driven resolver (iced-x86)"]
         SIG["sigmaker/: cross-build Signature Maker, relocation anchors"]
         SRC --> SCAN
@@ -473,19 +491,30 @@ flowchart TB
 
 ## Performance
 
-The matcher anchors each pattern on its rarest fixed byte (a static frequency table), not the first
-one, so common bytes like `0x48` (REX.W) do not flood the prefilter. It uses an AVX2 path chosen at
-runtime via `is_x86_feature_detected!` with a scalar fallback. For large pattern sets it switches to
-a single-pass multi-pattern index, so cost grows with the buffer plus matches rather than the buffer
-times the pattern count.
+A single pattern is anchored on its two rarest fixed bytes, by how often each byte occurs in real client
+code, so common bytes like `0x48` (REX.W) do not flood the prefilter. Several patterns are checked in one
+pass: each is represented by the four bytes that are rarest in the code at hand, and shuffle lookups test
+32 positions against all of them at once, so cost grows with the buffer plus matches rather than the
+buffer times the pattern count. The AVX2 paths are chosen at runtime via `is_x86_feature_detected!`, each
+with a scalar fallback that is tested to report the same matches.
 
-Synthetic throughput (criterion `cargo bench`, 8 MiB code-like buffer) on the author's hardware: the
-single-pattern AVX2 path with a rarest-byte anchor scans at roughly 29 GiB/s, versus roughly 0.8 GiB/s
-when forced onto a common byte like `0x48`, about a 37x difference, which is exactly why the anchor
-heuristic exists. (The multi-pattern index path is scalar, so it trades that per-byte speed for
-O(buffer + matches) instead of O(buffer x patterns); the 29 GiB/s figure is the single-pattern case.) (`cargo run --release --example
-throughput` is a dependency-light equivalent.) These figures are synthetic and hardware-dependent;
-reproduce them locally with `cargo bench`.
+The Signature Maker keeps what it learns about a client, such as its instruction boundaries, call graph
+and vtables, for the next target, settles every length of a signature with one search, and drops a
+candidate as soon as it can no longer win.
+
+Whole command runs on the author's 8-core desktop, median, with the client files already in the file
+cache:
+
+| Command | Time |
+|---|---|
+| `scan --file`, 75 MB 64-bit client, 52 patterns | 22 ms |
+| `scan --file`, the same client, 315 patterns | 28 ms |
+| `mksig --rva`, two 9 MB clients | 15 ms |
+| `mksig --rva`, the 75 MB client, target without a unique byte signature | 46 to 73 ms |
+| `mksig --sig`, five 9 MB clients, signature that breaks between them | 172 ms |
+
+They are hardware-dependent. `cargo bench` measures the matcher and the generator on synthetic code, and
+`cargo run --release --example throughput` is a dependency-light equivalent for the former.
 
 Against a live process, `--profile` breaks the wall clock into its read, scan, and resolve phases
 (and sweeps work-unit sizes) so the tuning is measured, not guessed.

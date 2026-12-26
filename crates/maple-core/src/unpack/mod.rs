@@ -13,6 +13,7 @@ mod verify;
 
 use std::io;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 pub use dump::locate_unlicense;
 pub use native::{component_dir, locate_native_dumper, run_native_dumper};
@@ -23,6 +24,71 @@ const READ: u32 = 0x4000_0000;
 
 const DEAD_STRIP: [&str; 2] = [".themida", ".boot"];
 const DEAD_DEEXEC: [&str; 3] = [".themida", ".boot", ".SCY"];
+
+const PACKER_SECTIONS: [&str; 3] = [".themida", ".winlice", ".boot"];
+
+fn is_packer_section(name: &str) -> bool {
+    PACKER_SECTIONS.iter().any(|p| name.eq_ignore_ascii_case(p))
+}
+
+/// Why `data` is an already-unpacked dump rather than a packed client, or `None` when it still looks
+/// packed or carries no packer sections at all. A packed client enters through the packer stub; a
+/// dump keeps the packer's sections but enters straight at the original entry point, so running it
+/// never unpacks anything and tracing it for an entry point can only time out.
+#[must_use]
+pub fn dump_evidence(data: &[u8]) -> Option<Vec<String>> {
+    let pe = Pe::parse(data).ok()?;
+    if !pe.sections.iter().any(|s| is_packer_section(&s.name)) {
+        return None;
+    }
+    let entry = pe.sections.iter().find(|s| {
+        let span = s.vs.max(s.rs);
+        pe.aep >= s.va && u64::from(pe.aep) < u64::from(s.va) + u64::from(span)
+    })?;
+    if is_packer_section(&entry.name) {
+        return None;
+    }
+    let shown = if entry.name.is_empty() {
+        "an unnamed section"
+    } else {
+        entry.name.as_str()
+    };
+    let mut reasons = vec![format!(
+        "the entry point 0x{:X} is already inside {shown}, not the packer stub",
+        pe.aep
+    )];
+    if pe.section(".SCY").is_some() {
+        reasons.push("it carries the .SCY import section a dump tool adds".to_string());
+    }
+    if pe.section(".themida").is_some_and(|s| s.rs > 0) {
+        reasons.push(".themida holds the unpacked runtime data on disk".to_string());
+    }
+    Some(reasons)
+}
+
+/// When `input` is already a dump, say so and clean it directly: tracing it for an entry point
+/// would only wait out the dumper's timeout. Returns `None` for a packed input.
+fn clean_if_already_unpacked(
+    input: &Path,
+    out: &Path,
+    opts: &CleanOptions,
+    on: &mut dyn FnMut(Progress),
+) -> Option<io::Result<UnpackReport>> {
+    let data = match std::fs::read(input) {
+        Ok(d) => d,
+        Err(e) => return Some(Err(e)),
+    };
+    let reasons = dump_evidence(&data)?;
+    let name = input.file_name().map_or_else(
+        || input.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    on(Progress::Line(&format!(
+        "{name} is already unpacked: {}. Cleaning it directly instead of running the dumper.",
+        reasons.join("; ")
+    )));
+    Some(clean_to_path(input, out, opts, None, on))
+}
 
 fn rename_target(name: &str) -> Option<[u8; 8]> {
     match name {
@@ -509,10 +575,14 @@ pub fn unpack_to_path(
     out: &Path,
     opts: &CleanOptions,
     unlicense: Option<&Path>,
+    cancel: Option<&AtomicBool>,
     on: &mut dyn FnMut(Progress),
 ) -> io::Result<UnpackReport> {
+    if let Some(done) = clean_if_already_unpacked(packed, out, opts, on) {
+        return done;
+    }
     on(Progress::Stage(Stage::Locate));
-    let dump_path = dump::dump(packed, unlicense, on)?;
+    let dump_path = dump::dump(packed, unlicense, cancel, on)?;
 
     on(Progress::Stage(Stage::Clean));
     let raw = std::fs::read(&dump_path)?;

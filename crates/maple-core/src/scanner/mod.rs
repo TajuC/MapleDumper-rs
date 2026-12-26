@@ -1,4 +1,72 @@
+//! Masked byte matching. One pattern is matched by comparing its two rarest fixed bytes across a whole
+//! vector of positions at once; a set of patterns goes through [`ScannerIndex`], which tests every
+//! pattern in a single pass. Both report exactly the matches the scalar reference does.
+
 use crate::pattern::Signature;
+use std::ops::ControlFlow;
+
+mod index;
+pub(crate) mod refs;
+
+pub use index::{CodeStats, ScannerIndex};
+
+#[cfg(target_arch = "x86_64")]
+const LANE: usize = 32;
+
+// Occurrences of each byte per 64 KiB of code, measured over 211 MB of x86 and x64 client `.text`
+// (both weighted equally). Anchors are chosen by it, so a pattern's vector compare lands on the bytes
+// that really are rare in code: 0x24, 0x8D and 0x01 look innocuous but each make up over 1% of it.
+#[rustfmt::skip]
+const CODE_BYTE_WEIGHT: [u16; 256] = [
+    6749, 1002, 482, 503, 621, 324, 244, 206, 824, 139, 222, 190, 349, 250, 95, 845,
+    478, 164, 110, 71, 220, 381, 74, 90, 290, 95, 66, 85, 154, 79, 81, 103,
+    378, 47, 46, 52, 1770, 81, 44, 51, 225, 62, 51, 108, 101, 44, 37, 40,
+    247, 44, 59, 434, 97, 49, 39, 37, 177, 117, 40, 331, 103, 90, 42, 41,
+    362, 423, 117, 124, 743, 620, 119, 89, 3101, 284, 59, 65, 647, 602, 72, 59,
+    829, 279, 173, 158, 236, 191, 216, 209, 146, 123, 35, 98, 205, 149, 148, 143,
+    146, 33, 34, 50, 188, 92, 392, 38, 328, 45, 291, 51, 129, 46, 44, 42,
+    156, 37, 50, 54, 810, 472, 54, 59, 150, 64, 33, 45, 175, 204, 66, 73,
+    254, 153, 41, 937, 437, 908, 95, 74, 222, 1344, 150, 3121, 162, 1739, 113, 56,
+    394, 42, 36, 42, 99, 77, 55, 109, 166, 43, 36, 33, 83, 42, 42, 41,
+    109, 74, 30, 124, 63, 55, 30, 35, 100, 32, 39, 33, 60, 39, 46, 90,
+    114, 50, 39, 47, 77, 51, 132, 93, 194, 203, 115, 49, 84, 64, 83, 158,
+    810, 396, 193, 329, 337, 74, 419, 412, 334, 345, 67, 132, 1732, 58, 148, 135,
+    202, 116, 176, 73, 81, 51, 72, 92, 146, 75, 55, 117, 112, 52, 44, 51,
+    141, 73, 43, 40, 86, 38, 42, 43, 1662, 509, 76, 315, 225, 53, 43, 48,
+    302, 87, 110, 86, 127, 51, 138, 100, 231, 144, 142, 106, 411, 167, 210, 2649,
+];
+
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(32))]
+#[derive(Clone)]
+struct Lane {
+    value: [u8; LANE],
+    mask: [u8; LANE],
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Lane {
+    fn all_of(signature: &Signature) -> Vec<Self> {
+        let lanes = signature
+            .bytes
+            .chunks(LANE)
+            .zip(signature.mask.chunks(LANE));
+        lanes
+            .map(|(bytes, mask)| {
+                let mut lane = Self {
+                    value: [0; LANE],
+                    mask: [0; LANE],
+                };
+                for (k, (&byte, _)) in bytes.iter().zip(mask).enumerate().filter(|(_, (_, m))| **m)
+                {
+                    lane.value[k] = byte;
+                    lane.mask[k] = 0xFF;
+                }
+                lane
+            })
+            .collect()
+    }
+}
 
 pub struct CompiledPattern {
     bytes: Vec<u8>,
@@ -7,6 +75,9 @@ pub struct CompiledPattern {
     // return `None`), so the anchor is non-optional and the scan paths never branch on its absence.
     anchor: (usize, u8),
     secondary: Option<(usize, u8)>,
+    // The pattern as value and mask vectors, wildcards zeroed in both, padded to whole lanes.
+    #[cfg(target_arch = "x86_64")]
+    lanes: Vec<Lane>,
 }
 
 impl CompiledPattern {
@@ -23,7 +94,7 @@ impl CompiledPattern {
                 .filter(|&(_, &significant)| significant)
                 .filter(|&(i, _)| Some(i) != skip)
                 .map(|(i, _)| (i, signature.bytes[i]))
-                .min_by_key(|&(_, byte)| byte_frequency(byte))
+                .min_by_key(|&(_, byte)| CODE_BYTE_WEIGHT[byte as usize])
         };
         let anchor = fixed(None)?;
         let secondary = fixed(Some(anchor.0));
@@ -32,7 +103,34 @@ impl CompiledPattern {
             mask: signature.mask.clone(),
             anchor,
             secondary,
+            #[cfg(target_arch = "x86_64")]
+            lanes: Lane::all_of(signature),
         })
+    }
+
+    /// Compile a literal byte string, every byte significant. `None` when it is empty.
+    #[must_use]
+    pub(crate) fn literal(bytes: &[u8]) -> Option<Self> {
+        Self::new(&Signature {
+            bytes: bytes.to_vec(),
+            mask: vec![true; bytes.len()],
+        })
+    }
+
+    /// The byte at `at` when it is significant; `None` for a wildcard or past the end.
+    fn fixed(&self, at: usize) -> Option<u8> {
+        (self.mask.get(at) == Some(&true)).then(|| self.bytes[at])
+    }
+
+    /// How many leading bytes match at `start`, up to the first mismatch or the end of either side.
+    #[must_use]
+    pub(crate) fn matched_prefix(&self, haystack: &[u8], start: usize) -> usize {
+        self.bytes
+            .iter()
+            .zip(&self.mask)
+            .zip(&haystack[start..])
+            .take_while(|&((byte, &significant), found)| !significant || found == byte)
+            .count()
     }
 
     #[must_use]
@@ -66,164 +164,168 @@ pub fn byte_frequency(b: u8) -> u32 {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+fn has_avx2() -> bool {
+    std::is_x86_feature_detected!("avx2")
+}
+
 #[inline]
 fn matches_at(bytes: &[u8], mask: &[bool], haystack: &[u8], start: usize) -> bool {
-    for (k, (&byte, &significant)) in bytes.iter().zip(mask).enumerate() {
-        if significant && haystack[start + k] != byte {
-            return false;
-        }
-    }
-    true
+    bytes
+        .iter()
+        .zip(mask)
+        .zip(&haystack[start..])
+        .all(|((&byte, &significant), &found)| !significant || found == byte)
 }
 
+/// Every match of `pat` in `haystack`, ascending.
 #[must_use]
 pub fn find_all(haystack: &[u8], pat: &CompiledPattern) -> Vec<usize> {
-    let len = pat.bytes.len();
-    let n = haystack.len();
-    if len == 0 || n < len {
-        return Vec::new();
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::is_x86_feature_detected!("avx2") {
-            return unsafe { find_all_avx2(haystack, pat) };
-        }
-    }
-    find_all_scalar(haystack, pat)
+    let mut out = Vec::new();
+    each_match(haystack, pat, 0, |start| {
+        out.push(start);
+        ControlFlow::Continue(())
+    });
+    out
 }
 
-fn find_all_scalar(haystack: &[u8], pat: &CompiledPattern) -> Vec<usize> {
-    let (anchor_pos, anchor_byte) = pat.anchor;
-    let len = pat.bytes.len();
-    let n = haystack.len();
-    let mut out = Vec::new();
-    if len == 0 || n < len {
-        return out;
+/// Hand every match starting at or after `from` to `hit`, ascending, until it breaks. Stopping early is
+/// what makes an "is it unique" question cheap: two matches already answer it.
+pub(crate) fn each_match(
+    haystack: &[u8],
+    pat: &CompiledPattern,
+    from: usize,
+    mut hit: impl FnMut(usize) -> ControlFlow<()>,
+) {
+    let Some(starts) = (haystack.len() + 1).checked_sub(pat.len()) else {
+        return;
+    };
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        // SAFETY: AVX2 support was just checked.
+        let _ = unsafe { each_match_avx2(haystack, pat, from, starts, &mut hit) };
+        return;
     }
-    let last_start = n - len;
-    for start in 0..=last_start {
+    let _ = each_match_scalar(haystack, pat, from, starts, &mut hit);
+}
+
+fn each_match_scalar(
+    haystack: &[u8],
+    pat: &CompiledPattern,
+    from: usize,
+    starts: usize,
+    hit: &mut impl FnMut(usize) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    let (anchor_pos, anchor_byte) = pat.anchor;
+    for start in from..starts {
         if haystack[start + anchor_pos] == anchor_byte
             && matches_at(&pat.bytes, &pat.mask, haystack, start)
         {
-            out.push(start);
+            hit(start)?;
         }
     }
-    out
+    ControlFlow::Continue(())
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn find_all_avx2(haystack: &[u8], pat: &CompiledPattern) -> Vec<usize> {
+fn verify_avx2(haystack: &[u8], pat: &CompiledPattern, start: usize) -> bool {
     use core::arch::x86_64::{
-        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8,
+        _mm256_load_si256, _mm256_loadu_si256, _mm256_testz_si256, _mm256_xor_si256,
     };
-    let (anchor_pos, anchor_byte) = pat.anchor;
-    let len = pat.bytes.len();
-    let n = haystack.len();
-    let mut out = Vec::new();
-    if len == 0 || n < len {
-        return out;
+    // Near the end a whole lane may not fit, so the last few candidates are compared byte by byte.
+    if start + pat.lanes.len() * LANE > haystack.len() {
+        return matches_at(&pat.bytes, &pat.mask, haystack, start);
     }
-    let last_start = n - len;
-    let scan_end = last_start + anchor_pos;
-    let ptr = haystack.as_ptr();
-    let va = _mm256_set1_epi8(anchor_byte as i8);
-    let mut i = anchor_pos;
-    while i + 32 <= n && i <= scan_end {
-        let chunk = unsafe { _mm256_loadu_si256(ptr.add(i).cast::<__m256i>()) };
-        let eq = _mm256_cmpeq_epi8(chunk, va);
-        let mut bits = _mm256_movemask_epi8(eq) as u32;
+    pat.lanes.iter().enumerate().all(|(k, lane)| {
+        // SAFETY: the check above keeps `start + (k + 1) * LANE` inside `haystack`, and `Lane` is
+        // 32-byte aligned with both arrays a full vector long.
+        let (found, value, mask) = unsafe {
+            (
+                _mm256_loadu_si256(haystack.as_ptr().add(start + k * LANE).cast()),
+                _mm256_load_si256(lane.value.as_ptr().cast()),
+                _mm256_load_si256(lane.mask.as_ptr().cast()),
+            )
+        };
+        _mm256_testz_si256(_mm256_xor_si256(found, value), mask) == 1
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn each_match_avx2(
+    haystack: &[u8],
+    pat: &CompiledPattern,
+    from: usize,
+    starts: usize,
+    hit: &mut impl FnMut(usize) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    use core::arch::x86_64::{
+        _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
+        _mm256_or_si256, _mm256_set1_epi8, _mm256_testz_si256,
+    };
+    const UNROLL: usize = 4;
+    let first = pat.anchor;
+    let second = pat.secondary.unwrap_or(first);
+    let first_byte = _mm256_set1_epi8(first.1 as i8);
+    let second_byte = _mm256_set1_epi8(second.1 as i8);
+    // Bit k of the result is set when both anchor bytes sit where a match starting at `at + k` needs
+    // them. Callers keep `at + LANE <= starts`, and an anchor offset is below the pattern length, so
+    // `at + offset + LANE <= haystack.len()`.
+    let candidates = |at: usize| {
+        // SAFETY: in bounds by the argument above.
+        let (a, b) = unsafe {
+            let base = haystack.as_ptr().add(at);
+            (
+                _mm256_loadu_si256(base.add(first.0).cast()),
+                _mm256_loadu_si256(base.add(second.0).cast()),
+            )
+        };
+        _mm256_and_si256(
+            _mm256_cmpeq_epi8(a, first_byte),
+            _mm256_cmpeq_epi8(b, second_byte),
+        )
+    };
+    let mut drain = |mut bits: u32, at: usize| {
         while bits != 0 {
-            let bit = bits.trailing_zeros() as usize;
-            let anchor_abs = i + bit;
-            if anchor_abs <= scan_end {
-                let start = anchor_abs - anchor_pos;
-                if matches_at(&pat.bytes, &pat.mask, haystack, start) {
-                    out.push(start);
-                }
-            }
+            let start = at + bits.trailing_zeros() as usize;
             bits &= bits - 1;
-        }
-        i += 32;
-    }
-    while i <= scan_end {
-        if unsafe { *ptr.add(i) } == anchor_byte {
-            let start = i - anchor_pos;
-            if matches_at(&pat.bytes, &pat.mask, haystack, start) {
-                out.push(start);
+            if verify_avx2(haystack, pat, start) {
+                hit(start)?;
             }
         }
-        i += 1;
-    }
-    out
-}
+        ControlFlow::Continue(())
+    };
 
-struct Anchored<'a> {
-    idx: usize,
-    anchor_pos: usize,
-    secondary: Option<(usize, u8)>,
-    pat: &'a CompiledPattern,
-}
-
-/// A multi-pattern index that scans a buffer once for many patterns instead of rescanning it per
-/// pattern. Each pattern is bucketed by its anchor byte; a position whose byte hits a bucket is
-/// verified against only the patterns in that bucket, so the work is proportional to the buffer
-/// plus the matches, not to the buffer times the pattern count.
-///
-/// When many patterns share a common anchor byte (the worst case for an anchor-only index, for
-/// example a corpus of `48 ...` x64 prologues), the single byte stops discriminating and every
-/// position in that bucket pays a full verification. Each bucket entry therefore also carries a
-/// second fixed byte at a different offset, the next rarest in the pattern, and the scan rejects a
-/// candidate on that one extra comparison before the full compare. The accepted match set is
-/// unchanged; the second byte is part of the pattern that the full compare would check regardless.
-pub struct ScannerIndex<'a> {
-    by_anchor: Vec<Vec<Anchored<'a>>>,
-}
-
-impl<'a> ScannerIndex<'a> {
-    #[must_use]
-    pub fn build(patterns: impl Iterator<Item = (usize, &'a CompiledPattern)>) -> Self {
-        let mut by_anchor: Vec<Vec<Anchored<'a>>> = (0..256).map(|_| Vec::new()).collect();
-        for (idx, pat) in patterns {
-            let (anchor_pos, anchor_byte) = pat.anchor;
-            by_anchor[anchor_byte as usize].push(Anchored {
-                idx,
-                anchor_pos,
-                secondary: pat.secondary,
-                pat,
-            });
-        }
-        Self { by_anchor }
-    }
-
-    /// Scan `haystack` once, calling `hit(pattern_idx, start)` for every match whose start is below
-    /// `accept_len`. The set of `(pattern_idx, start)` pairs is identical to running [`find_all`]
-    /// per pattern; only the order differs (callers sort).
-    pub fn scan(&self, haystack: &[u8], accept_len: usize, mut hit: impl FnMut(usize, usize)) {
-        let n = haystack.len();
-        for pos in 0..n {
-            for a in &self.by_anchor[haystack[pos] as usize] {
-                if pos < a.anchor_pos {
-                    continue;
-                }
-                let start = pos - a.anchor_pos;
-                if start >= accept_len {
-                    continue;
-                }
-                if start + a.pat.bytes.len() > n {
-                    continue;
-                }
-                if let Some((sec_pos, sec_byte)) = a.secondary
-                    && haystack[start + sec_pos] != sec_byte
-                {
-                    continue;
-                }
-                if matches_at(&a.pat.bytes, &a.pat.mask, haystack, start) {
-                    hit(a.idx, start);
-                }
+    let mut at = from;
+    while at + UNROLL * LANE <= starts {
+        let blocks: [_; UNROLL] = [
+            candidates(at),
+            candidates(at + LANE),
+            candidates(at + 2 * LANE),
+            candidates(at + 3 * LANE),
+        ];
+        let any = _mm256_or_si256(
+            _mm256_or_si256(blocks[0], blocks[1]),
+            _mm256_or_si256(blocks[2], blocks[3]),
+        );
+        if _mm256_testz_si256(any, any) == 0 {
+            for (k, block) in blocks.into_iter().enumerate() {
+                drain(_mm256_movemask_epi8(block) as u32, at + k * LANE)?;
             }
         }
+        at += UNROLL * LANE;
     }
+    while at + LANE <= starts {
+        drain(_mm256_movemask_epi8(candidates(at)) as u32, at)?;
+        at += LANE;
+    }
+    for start in at..starts {
+        if haystack[start + first.0] == first.1 && verify_avx2(haystack, pat, start) {
+            hit(start)?;
+        }
+    }
+    ControlFlow::Continue(())
 }
 
 #[cfg(test)]
@@ -251,7 +353,7 @@ mod tests {
         out
     }
 
-    fn sig(bytes: &[u8], mask: &[bool]) -> Signature {
+    pub(super) fn sig(bytes: &[u8], mask: &[bool]) -> Signature {
         Signature {
             bytes: bytes.to_vec(),
             mask: mask.to_vec(),
@@ -304,9 +406,9 @@ mod tests {
         assert_eq!(find_all(&blob, &cp), vec![60]);
     }
 
-    struct XorShift(u64);
+    pub(super) struct XorShift(pub(super) u64);
     impl XorShift {
-        fn next_u64(&mut self) -> u64 {
+        pub(super) fn next_u64(&mut self) -> u64 {
             self.0 ^= self.0 << 13;
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
@@ -350,7 +452,14 @@ mod tests {
             mask[0] = true;
             let s = sig(&bytes, &mask);
             let cp = CompiledPattern::new(&s).unwrap();
-            let avx2 = unsafe { find_all_avx2(&haystack, &cp) };
+            let mut avx2 = Vec::new();
+            if let Some(starts) = (n + 1).checked_sub(cp.len()) {
+                let mut push = |start| {
+                    avx2.push(start);
+                    ControlFlow::Continue(())
+                };
+                let _ = unsafe { each_match_avx2(&haystack, &cp, 0, starts, &mut push) };
+            }
             assert_eq!(avx2, reference(&haystack, &s), "n={n}");
         }
     }
@@ -367,11 +476,15 @@ mod tests {
             mask[0] = true;
             let s = sig(&bytes, &mask);
             let cp = CompiledPattern::new(&s).unwrap();
-            assert_eq!(
-                find_all_scalar(&haystack, &cp),
-                reference(&haystack, &s),
-                "n={n}"
-            );
+            let mut scalar = Vec::new();
+            if let Some(starts) = (n + 1).checked_sub(cp.len()) {
+                let mut push = |start| {
+                    scalar.push(start);
+                    ControlFlow::Continue(())
+                };
+                let _ = each_match_scalar(&haystack, &cp, 0, starts, &mut push);
+            }
+            assert_eq!(scalar, reference(&haystack, &s), "n={n}");
         }
     }
 

@@ -26,15 +26,20 @@
 //! caller ([`super::vtable_relocate`]) reaches builds over the highest-confidence chain and reports the
 //! version ranges each minted AOB covers. x86 / PE32 only.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
+use std::ops::ControlFlow;
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind};
 
+use rayon::prelude::*;
+
 use super::identity::{enclosing_function, make_string_anchor, resolve_string_anchor};
 use super::types::ImageInput;
-use super::{bitness, read_at, read_region};
+use super::{bitness, read_at};
 use crate::domain::StringAnchor;
+use crate::memory::Region;
 use crate::pattern::Arch;
+use crate::scanner::{CompiledPattern, each_match};
 
 // A vtable shorter than this carries too little structure to identify uniquely (a handful of common
 // base-class slots recurs across many classes); only tables at least this long are used as anchors.
@@ -86,19 +91,15 @@ fn in_code(img: &ImageInput, abs: usize) -> bool {
         .any(|r| abs >= r.base && abs < r.base + r.size)
 }
 
-fn whole_image(img: &ImageInput) -> Vec<u8> {
-    read_region(img.source, img.base, img.size)
-}
-
 // Code-pointer width: 4 bytes on x86, 8 on x64. Vtable slots, and the pointer runs that identify a
 // vtable, are this wide.
 fn ptr_size(arch: Arch) -> usize {
     if matches!(arch, Arch::X64) { 8 } else { 4 }
 }
 
-// Read a `psize`-wide little-endian pointer at `i`, or `None` if it runs past `buf`.
-fn read_ptr(buf: &[u8], i: usize, psize: usize) -> Option<usize> {
-    let b = buf.get(i..i + psize)?;
+// Read a `psize`-wide little-endian pointer at the start of `bytes`, or `None` if it is cut off.
+fn read_ptr(bytes: &[u8], psize: usize) -> Option<usize> {
+    let b = bytes.get(..psize)?;
     Some(if psize == 8 {
         u64::from_le_bytes(b.try_into().ok()?) as usize
     } else {
@@ -106,36 +107,87 @@ fn read_ptr(buf: &[u8], i: usize, psize: usize) -> Option<usize> {
     })
 }
 
+fn whole(img: &ImageInput) -> Region {
+    Region {
+        base: img.base,
+        size: img.size,
+    }
+}
+
+/// Every vtable of one image and what resolving against them needs to know about their methods.
+pub(super) struct Tables {
+    /// Start RVA and slot target RVAs, in address order.
+    list: Vec<(usize, Vec<usize>)>,
+    // The method each distinct slot target dispatches to once a thunk is followed, whether there was
+    // one, and how many tables share the slot target.
+    methods: HashMap<usize, Method>,
+}
+
+struct Method {
+    real: usize,
+    via_thunk: bool,
+    tables: u32,
+    mnemonics: Vec<u16>,
+}
+
+impl Tables {
+    pub(super) fn find(img: &ImageInput) -> Self {
+        let list = vtables(img);
+        let mut targets: Vec<usize> = Vec::new();
+        for (_, slots) in &list {
+            let mut distinct = slots.clone();
+            distinct.sort_unstable();
+            distinct.dedup();
+            targets.append(&mut distinct);
+        }
+        // A target now appears once per table that lists it.
+        targets.par_sort_unstable();
+        let methods = targets
+            .par_chunk_by(|a, b| a == b)
+            .map(|same| {
+                let (real, via_thunk) = follow_thunk(img, same[0]);
+                let method = Method {
+                    real,
+                    via_thunk,
+                    tables: same.len() as u32,
+                    mnemonics: slot_mnemonics(img, same[0], SLOT_WINDOW),
+                };
+                (same[0], method)
+            })
+            .collect();
+        Self { list, methods }
+    }
+}
+
 /// Every vtable in the image: a run of at least [`MIN_RUN`] consecutive pointer-wide (4 bytes on x86,
 /// 8 on x64) values into executable code. Returns each run's start RVA and the slot target RVAs. Vtables
 /// sit in `.rdata` or, in this corpus, in `.text`; scanning the whole image by pointer-into-code finds
 /// them wherever they live. Every loop is bounded by the buffer length so a malformed image cannot spin.
-fn vtables(img: &ImageInput, buf: &[u8]) -> Vec<(usize, Vec<usize>)> {
-    let base = img.base;
+fn vtables(img: &ImageInput) -> Vec<(usize, Vec<usize>)> {
     let psize = ptr_size(img.arch);
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    let end = buf.len() & !(psize - 1);
-    while i + psize <= end {
-        let v = read_ptr(buf, i, psize).unwrap_or(0);
-        if in_code(img, v) {
-            let start = i;
-            let mut slots = Vec::new();
-            while i + psize <= end {
-                let v = read_ptr(buf, i, psize).unwrap_or(0);
-                if !in_code(img, v) {
-                    break;
-                }
-                slots.push(v - base);
-                i += psize;
+    let parts = img.scan_region(&whole(img), 0, |base, bytes, _| {
+        let mut runs: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut open = false;
+        for (i, pointer) in bytes.chunks_exact(psize).enumerate() {
+            let target = read_ptr(pointer, psize).filter(|&v| in_code(img, v));
+            match target {
+                Some(v) if open => runs.last_mut().expect("a run is open").1.push(v - img.base),
+                Some(v) => runs.push((base - img.base + i * psize, vec![v - img.base])),
+                None => {}
             }
-            if slots.len() >= MIN_RUN {
-                out.push((start, slots));
-            }
-        } else {
-            i += psize;
+            open = target.is_some();
+        }
+        runs
+    });
+    // A run that reaches the end of one piece carries on in the next.
+    let mut out: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (start, slots) in parts.into_iter().flatten() {
+        match out.last_mut() {
+            Some((s, held)) if *s + held.len() * psize == start => held.extend(slots),
+            _ => out.push((start, slots)),
         }
     }
+    out.retain(|(_, slots)| slots.len() >= MIN_RUN);
     out
 }
 
@@ -149,40 +201,26 @@ pub(super) fn membership(
     img: &ImageInput,
     rva: usize,
 ) -> Option<(usize, usize, usize, Option<String>)> {
-    let buf = whole_image(img);
-    let psize = ptr_size(img.arch);
-    for (start, slots) in vtables(img, &buf) {
-        if let Some(slot) = slots.iter().position(|&s| s == rva) {
-            return Some((
-                start,
-                slot,
-                slots.len(),
-                rtti_class_name(img, &buf, start, psize),
-            ));
-        }
-    }
-    None
+    img.tables().list.iter().find_map(|(start, slots)| {
+        let slot = slots.iter().position(|&s| s == rva)?;
+        Some((*start, slot, slots.len(), rtti_class_name(img, *start)))
+    })
 }
 
 // Best-effort MSVC RTTI class-name read (x86): vtable[-1] -> CompleteObjectLocator; COL+0x0C ->
 // TypeDescriptor; TD+0x08 -> the mangled name (".?AVClassName@@"), de-mangled to "ClassName". These dumps
 // are fixed-base (the locators hold absolute VAs, not image-base-relative offsets). `None` when any link
 // is absent or out of range.
-fn rtti_class_name(img: &ImageInput, buf: &[u8], table_rva: usize, psize: usize) -> Option<String> {
+fn rtti_class_name(img: &ImageInput, table_rva: usize) -> Option<String> {
     if !matches!(img.arch, Arch::X86) {
         return None;
     }
-    let base = img.base;
-    let col_va = read_ptr(buf, table_rva.checked_sub(psize)?, psize)?;
-    let col_rva = col_va.checked_sub(base)?;
-    let td_va = read_ptr(buf, col_rva.checked_add(0x0C)?, psize)?;
-    let name_off = td_va.checked_sub(base)?.checked_add(0x08)?;
-    if name_off >= buf.len() {
-        return None;
-    }
-    let rel_end = buf[name_off..].iter().take(160).position(|&b| b == 0)?;
-    let raw = std::str::from_utf8(&buf[name_off..name_off + rel_end]).ok()?;
-    demangle_rtti_name(raw)
+    let pointer = |rva: usize| read_ptr(&read_at(img.source, img.base, rva, 4), 4);
+    let col_rva = pointer(table_rva.checked_sub(4)?)?.checked_sub(img.base)?;
+    let td_rva = pointer(col_rva.checked_add(0x0C)?)?.checked_sub(img.base)?;
+    let name = read_at(img.source, img.base, td_rva.checked_add(0x08)?, 160);
+    let end = name.iter().position(|&b| b == 0)?;
+    demangle_rtti_name(std::str::from_utf8(&name[..end]).ok()?)
 }
 
 // ".?AVCWvsContext@@" -> "CWvsContext"; ".?AUSomeStruct@@" -> "SomeStruct". `None` when it is not a
@@ -265,7 +303,7 @@ const NEG: i64 = i64::MIN / 4;
 /// contiguous inserted or removed block into one penalty. Returns the mapping from each reference slot
 /// to its aligned candidate slot (`None` where a method has no counterpart), which lets the target slot
 /// follow methods inserted or removed before it. Match quality is then scored by [`weighted_agreement`].
-fn align(ref_fp: &[Vec<u16>], cand_fp: &[Vec<u16>]) -> Vec<Option<usize>> {
+fn align<R: AsRef<[u16]>, C: AsRef<[u16]>>(ref_fp: &[R], cand_fp: &[C]) -> Vec<Option<usize>> {
     let m = ref_fp.len();
     let n = cand_fp.len();
     if m == 0 || n == 0 {
@@ -273,7 +311,8 @@ fn align(ref_fp: &[Vec<u16>], cand_fp: &[Vec<u16>]) -> Vec<Option<usize>> {
     }
     let w = n + 1;
     let sc = |i: usize, j: usize| -> i64 {
-        ((2.0 * dice_sorted(&ref_fp[i], &cand_fp[j]) - 1.0) * SCALE as f64).round() as i64
+        ((2.0 * dice_sorted(ref_fp[i].as_ref(), cand_fp[j].as_ref()) - 1.0) * SCALE as f64).round()
+            as i64
     };
     let mut mm = vec![NEG; (m + 1) * w]; // best alignment ending by pairing ref[i-1] with cand[j-1]
     let mut gx = vec![NEG; (m + 1) * w]; // ending with ref[i-1] over a gap (cand not consumed)
@@ -354,9 +393,9 @@ fn align(ref_fp: &[Vec<u16>], cand_fp: &[Vec<u16>]) -> Vec<Option<usize>> {
 /// contributes nothing but still counts in the denominator, so a missing class-specific override (high
 /// weight) sharply lowers the score while a missing shared base method (low weight) barely moves it.
 /// This is what separates the target's own table from a sibling class that shares only the backbone.
-fn weighted_agreement(
-    ref_fp: &[Vec<u16>],
-    cand_fp: &[Vec<u16>],
+fn weighted_agreement<R: AsRef<[u16]>, C: AsRef<[u16]>>(
+    ref_fp: &[R],
+    cand_fp: &[C],
     mapping: &[Option<usize>],
     weights: &[f64],
 ) -> f64 {
@@ -366,7 +405,7 @@ fn weighted_agreement(
         let weight = weights.get(i).copied().unwrap_or(1.0);
         den += weight;
         if let Some(j) = slot {
-            num += weight * dice_sorted(&ref_fp[i], &cand_fp[*j]);
+            num += weight * dice_sorted(ref_fp[i].as_ref(), cand_fp[*j].as_ref());
         }
     }
     if den > 0.0 { num / den } else { 0.0 }
@@ -426,16 +465,20 @@ fn follow_thunk(img: &ImageInput, slot_rva: usize) -> (usize, bool) {
 
 /// The code-pointer run starting exactly at `vt_rva`, or `None` if there is no run of at least
 /// [`MIN_RUN`] pointers there. Used to read a vtable at an address recovered from its constructor.
-fn vtable_at(img: &ImageInput, buf: &[u8], vt_rva: usize) -> Option<Vec<usize>> {
+fn vtable_at(img: &ImageInput, vt_rva: usize) -> Option<Vec<usize>> {
+    const STEP: usize = 64;
     let mut slots = Vec::new();
-    let mut i = vt_rva;
-    while i + 4 <= buf.len() {
-        let v = u32::from_le_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]) as usize;
-        if !in_code(img, v) {
+    loop {
+        let bytes = read_at(img.source, img.base, vt_rva + slots.len() * 4, STEP * 4);
+        let targets = bytes.as_chunks::<4>().0.iter();
+        let run = targets
+            .map(|b| u32::from_le_bytes(*b) as usize)
+            .take_while(|&v| in_code(img, v));
+        let before = slots.len();
+        slots.extend(run.map(|v| v - img.base));
+        if slots.len() - before < STEP {
             break;
         }
-        slots.push(v - img.base);
-        i += 4;
     }
     (slots.len() >= MIN_RUN).then_some(slots)
 }
@@ -445,36 +488,46 @@ fn vtable_at(img: &ImageInput, buf: &[u8], vt_rva: usize) -> Option<Vec<usize>> 
 // split puts them in adjacent enclosing-function pieces.
 const INSTALL_WINDOW: usize = 2048;
 
-/// Whether the vtable address `vt_abs` appears as a 4-byte value within [`INSTALL_WINDOW`] of `f`.
-fn window_has_vtable(buf: &[u8], f: usize, vt_abs: u32) -> bool {
+/// The bytes within [`INSTALL_WINDOW`] of `f`, with one more pointer's worth behind them, and the RVA of
+/// the first.
+fn install_window(img: &ImageInput, f: usize) -> Vec<u8> {
     let lo = f.saturating_sub(INSTALL_WINDOW);
-    let hi = (f + INSTALL_WINDOW).min(buf.len().saturating_sub(4));
-    (lo..=hi).any(|i| u32::from_le_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]) == vt_abs)
+    let hi = (f + INSTALL_WINDOW + 4).min(img.size);
+    read_at(img.source, img.base, lo, hi.saturating_sub(lo))
+}
+
+/// Whether the vtable address `vt_abs` appears as a 4-byte value within [`INSTALL_WINDOW`] of `f`.
+fn window_has_vtable(img: &ImageInput, f: usize, vt_abs: u32) -> bool {
+    let needle = vt_abs.to_le_bytes();
+    install_window(img, f).windows(4).any(|w| *w == needle)
 }
 
 /// Find a string-anchorable function next to a site that installs the vtable at `vt_abs`. The function
 /// that loads the class string and the instruction that writes the vtable can land in adjacent
 /// prologue-split pieces, so the test is not "the install site IS the string function" but "the string
 /// function's window contains the install", which the resolve step mirrors. Returns that string anchor.
-fn find_installer(img: &ImageInput, buf: &[u8], vt_abs: u32) -> Option<StringAnchor> {
-    let mut seen = std::collections::BTreeSet::new();
-    let mut i = 0usize;
-    while i + 4 <= buf.len() {
-        if u32::from_le_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]) == vt_abs
-            && in_code(img, img.base + i)
-        {
-            let ctor = enclosing_function(img, i);
-            if seen.insert(ctor)
-                && let Some(sa) = make_string_anchor(img, ctor)
-                && let Some(f) = resolve_string_anchor(img, &sa)
-                && window_has_vtable(buf, f, vt_abs)
-            {
-                return Some(sa);
+fn find_installer(img: &ImageInput, vt_abs: u32) -> Option<StringAnchor> {
+    let needle = CompiledPattern::literal(&vt_abs.to_le_bytes())?;
+    let sites = img.scan_region(&whole(img), needle.len(), |base, bytes, accept| {
+        let mut found = Vec::new();
+        each_match(bytes, &needle, 0, |start| {
+            if start < accept && in_code(img, base + start) {
+                found.push(base + start - img.base);
             }
+            ControlFlow::Continue(())
+        });
+        found
+    });
+    let mut seen = BTreeSet::new();
+    sites.into_iter().flatten().find_map(|site| {
+        let ctor = enclosing_function(img, site);
+        if !seen.insert(ctor) {
+            return None;
         }
-        i += 1;
-    }
-    None
+        let sa = make_string_anchor(img, ctor)?;
+        let f = resolve_string_anchor(img, &sa)?;
+        window_has_vtable(img, f, vt_abs).then_some(sa)
+    })
 }
 
 /// The vtable a string-anchored function installs: scan within [`INSTALL_WINDOW`] of `anchor_fn` for a
@@ -482,27 +535,25 @@ fn find_installer(img: &ImageInput, buf: &[u8], vt_abs: u32) -> Option<StringAnc
 /// (when several vtables sit nearby, the target's own wins).
 fn installed_vtable(
     img: &ImageInput,
-    buf: &[u8],
     anchor_fn: usize,
     ref_fp: &[Vec<u16>],
     weights: &[f64],
     slot_idx: usize,
 ) -> Option<(Vec<usize>, usize)> {
-    let lo = anchor_fn.saturating_sub(INSTALL_WINDOW);
-    let hi = (anchor_fn + INSTALL_WINDOW).min(buf.len().saturating_sub(4));
     let mut best: Option<(Vec<usize>, usize, f64)> = None;
-    let mut seen = std::collections::BTreeSet::new();
-    for i in lo..=hi {
-        let v = u32::from_le_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]) as usize;
-        let Some(rva) = v.checked_sub(img.base) else {
+    let mut seen = BTreeSet::new();
+    for value in install_window(img, anchor_fn).windows(4) {
+        let v = u32::from_le_bytes([value[0], value[1], value[2], value[3]]) as usize;
+        let Some(rva) = v.checked_sub(img.base).filter(|&rva| rva < img.size) else {
             continue;
         };
-        let Some(slots) = vtable_at(img, buf, rva) else {
-            continue;
-        };
-        if !seen.insert(rva) {
+        if seen.contains(&rva) {
             continue;
         }
+        let Some(slots) = vtable_at(img, rva) else {
+            continue;
+        };
+        seen.insert(rva);
         let cand_fp: Vec<Vec<u16>> = slots
             .iter()
             .map(|&sv| sorted(&slot_mnemonics(img, sv, SLOT_WINDOW)))
@@ -531,9 +582,8 @@ fn installed_vtable(
 fn resolve_via_installer(img: &ImageInput, anchor: &VtableAnchor) -> Option<usize> {
     let inst = anchor.installer.as_ref()?;
     let f = resolve_string_anchor(img, inst)?;
-    let buf = whole_image(img);
     let ref_fp: Vec<Vec<u16>> = anchor.fingerprint.iter().map(|v| sorted(v)).collect();
-    let (slots, cand_slot) = installed_vtable(img, &buf, f, &ref_fp, &anchor.weights, anchor.slot)?;
+    let (slots, cand_slot) = installed_vtable(img, f, &ref_fp, &anchor.weights, anchor.slot)?;
     let (real, _) = follow_thunk(img, slots[cand_slot]);
     Some(real)
 }
@@ -545,28 +595,18 @@ fn resolve_via_installer(img: &ImageInput, anchor: &VtableAnchor) -> Option<usiz
 /// dispatches the method. x86 only.
 #[must_use]
 pub(super) fn make_vtable_anchor(img: &ImageInput, target_entry: usize) -> Option<VtableAnchor> {
-    let buf = whole_image(img);
-    let vts = vtables(img, &buf);
-    // How many distinct tables share each method: an inherited base method recurs across many vtables, a
-    // class-specific override appears in one. This drives the per-slot distinctiveness weight below.
-    let mut table_count: HashMap<usize, u32> = HashMap::new();
-    for (_s, slots) in &vts {
-        for rva in slots.iter().copied().collect::<HashSet<_>>() {
-            *table_count.entry(rva).or_default() += 1;
-        }
-    }
+    let Tables { list, methods } = img.tables();
     // Every table that dispatches the method (>= MIN_SLOTS): (slot count, start RVA, slot index, via).
     let mut candidates: Vec<(usize, usize, usize, bool)> = Vec::new();
-    for (start, slots) in &vts {
-        if slots.len() < MIN_SLOTS {
-            continue;
-        }
-        for (i, &sv) in slots.iter().enumerate() {
-            let (real, via) = follow_thunk(img, sv);
-            if real == target_entry {
-                candidates.push((slots.len(), *start, i, via));
-                break; // a method rarely appears twice in one table; the first slot is enough
-            }
+    for (start, slots) in list.iter().filter(|(_, slots)| slots.len() >= MIN_SLOTS) {
+        // A method rarely appears twice in one table; the first slot is enough.
+        if let Some((i, method)) = slots
+            .iter()
+            .map(|sv| &methods[sv])
+            .enumerate()
+            .find(|(_, method)| method.real == target_entry)
+        {
+            candidates.push((slots.len(), *start, i, method.via_thunk));
         }
     }
     // Largest table first (most structure to match on), a direct slot before a thunked one, lowest
@@ -582,7 +622,7 @@ pub(super) fn make_vtable_anchor(img: &ImageInput, target_entry: usize) -> Optio
         // x64 references the table RIP-relatively and its address exceeds u32, so x64 relies on the
         // structural per-slot match alone rather than a truncated, potentially wrong scan.
         let inst = if matches!(img.arch, Arch::X86) {
-            find_installer(img, &buf, (img.base + start) as u32)
+            find_installer(img, (img.base + start) as u32)
         } else {
             None
         };
@@ -595,14 +635,15 @@ pub(super) fn make_vtable_anchor(img: &ImageInput, target_entry: usize) -> Optio
         }
     }
     let (start, slot, via_thunk, installer) = choice?;
-    let slots = vts.iter().find(|(s, _)| *s == start).map(|(_, sl)| sl)?;
+    let slots = list.iter().find(|(s, _)| *s == start).map(|(_, sl)| sl)?;
     let fingerprint = slots
         .iter()
-        .map(|&sv| slot_mnemonics(img, sv, SLOT_WINDOW))
+        .map(|sv| methods[sv].mnemonics.clone())
         .collect();
+    // An inherited base method recurs across many vtables, a class-specific override appears in one.
     let weights = slots
         .iter()
-        .map(|sv| 1.0 / f64::from(table_count.get(sv).copied().unwrap_or(1).max(1)))
+        .map(|sv| 1.0 / f64::from(methods[sv].tables))
         .collect();
     Some(VtableAnchor {
         slot,
@@ -623,30 +664,33 @@ pub(super) fn resolve_vtable_anchor(
     img: &ImageInput,
     anchor: &VtableAnchor,
 ) -> Option<(usize, f64, f64)> {
-    let buf = whole_image(img);
-    let vts = vtables(img, &buf);
+    let Tables { list, methods } = img.tables();
     let rl = anchor.fingerprint.len();
     // Alignment absorbs inserted and removed methods, so the size window can be generous; the agreement
     // and margin gates, not this filter, are what reject an unrelated table.
     let drift = rl / 4 + COUNT_TOLERANCE;
     let ref_fp: Vec<Vec<u16>> = anchor.fingerprint.iter().map(|v| sorted(v)).collect();
+    let aligned: Vec<_> = list
+        .par_iter()
+        .filter(|(_, slots)| slots.len() + drift >= rl && slots.len() <= rl + drift)
+        .map(|(_, slots)| {
+            let cand_fp: Vec<Vec<u16>> = slots
+                .iter()
+                .map(|sv| sorted(&methods[sv].mnemonics))
+                .collect();
+            let mapping = align(&ref_fp, &cand_fp);
+            let score = weighted_agreement(&ref_fp, &cand_fp, &mapping, &anchor.weights);
+            (slots, mapping, score)
+        })
+        .collect();
     let mut best_score = 0.0f64;
     let mut second = 0.0f64;
-    let mut best: Option<(Vec<usize>, Vec<Option<usize>>)> = None;
-    for (_start, slots) in &vts {
-        if slots.is_empty() || slots.len() + drift < rl || slots.len() > rl + drift {
-            continue;
-        }
-        let cand_fp: Vec<Vec<u16>> = slots
-            .iter()
-            .map(|&sv| sorted(&slot_mnemonics(img, sv, SLOT_WINDOW)))
-            .collect();
-        let mapping = align(&ref_fp, &cand_fp);
-        let score = weighted_agreement(&ref_fp, &cand_fp, &mapping, &anchor.weights);
+    let mut best: Option<(&Vec<usize>, Vec<Option<usize>>)> = None;
+    for (slots, mapping, score) in aligned {
         if score > best_score {
             second = best_score;
             best_score = score;
-            best = Some((slots.clone(), mapping));
+            best = Some((slots, mapping));
         } else if score > second {
             second = score;
         }
@@ -655,7 +699,7 @@ pub(super) fn resolve_vtable_anchor(
     let structural = best.and_then(|(slots, mapping)| {
         let cs = mapping.get(anchor.slot).copied().flatten()?;
         let &slot_rva = slots.get(cs)?;
-        Some((follow_thunk(img, slot_rva).0, best_score, second))
+        Some((methods[&slot_rva].real, best_score, second))
     });
     // A confident, unambiguous structural match wins and is exact (these are the gates the caller
     // applies). When it is weak or ambiguous, the class refactored past the per-slot matcher: ground the
@@ -675,7 +719,12 @@ pub(super) fn resolve_vtable_anchor(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::{BufferSource, Region};
+    use crate::memory::BufferSource;
+    use crate::sigmaker::read_region;
+
+    fn whole_image(img: &ImageInput) -> Vec<u8> {
+        read_region(img.source, img.base, img.size)
+    }
 
     const BASE: usize = 0x40_0000;
 
@@ -719,6 +768,7 @@ mod tests {
             packed: false,
             pack_reasons: Vec::new(),
             reloc: None,
+            index: Default::default(),
         }
     }
 
@@ -781,6 +831,7 @@ mod tests {
                 packed: pack.likely_packed,
                 pack_reasons: pack.reasons,
                 reloc: None,
+                index: Default::default(),
             }
         }
         let i83 = FileImage::open(&dir.join(names[0])).unwrap();
@@ -818,7 +869,8 @@ mod tests {
             let mut col_rva = None;
             let mut c = 0usize;
             while c + 0x10 <= buf.len() {
-                if read_ptr(&buf, c + 0x0C, 4) == Some(td_va) && read_ptr(&buf, c, 4) == Some(0) {
+                if read_ptr(&buf[c + 0x0C..], 4) == Some(td_va) && read_ptr(&buf[c..], 4) == Some(0)
+                {
                     col_rva = Some(c);
                     break;
                 }
@@ -831,7 +883,7 @@ mod tests {
                     let mut vtm1 = None;
                     let mut p = 0usize;
                     while p + 4 <= buf.len() {
-                        if read_ptr(&buf, p, 4) == Some(col_va) {
+                        if read_ptr(&buf[p..], 4) == Some(col_va) {
                             vtm1 = Some(p);
                             break;
                         }
@@ -879,7 +931,7 @@ mod tests {
                 size: 0x200,
             },
         );
-        let found = vtables(&img, &buf);
+        let found = vtables(&img);
         let vt = found
             .iter()
             .find(|(start, _)| *start == table)
@@ -914,7 +966,7 @@ mod tests {
                 size: 0x200,
             },
         );
-        let found = vtables(&img, &buf);
+        let found = vtables(&img);
         let vt = found
             .iter()
             .find(|(start, _)| *start == table)
@@ -1043,6 +1095,7 @@ mod tests {
             packed: pack.likely_packed,
             pack_reasons: pack.reasons,
             reloc: None,
+            index: Default::default(),
         }
     }
 
@@ -1074,8 +1127,7 @@ mod tests {
         let v88 = open_real(&v88i, "v88");
 
         // Locate the run that contains the known table start through the production enumerator.
-        let buf84 = whole_image(&v84);
-        let vts84 = vtables(&v84, &buf84);
+        let vts84 = vtables(&v84);
         let (start, slots) = vts84
             .iter()
             .find(|(s, sl)| *s <= 0x78F16C && 0x78F16C < *s + sl.len() * 4)
@@ -1159,8 +1211,7 @@ mod tests {
             .collect();
 
         let v84 = &inputs[1];
-        let buf = whole_image(v84);
-        let vts = vtables(v84, &buf);
+        let vts = vtables(v84);
         let (_, slots) = vts
             .iter()
             .find(|(s, sl)| *s <= 0x78F16C && 0x78F16C < *s + sl.len() * 4)
@@ -1226,8 +1277,7 @@ mod tests {
 
         // Anchor a clean method in v84 (index 1): slot 0 of the 0x78F16C table.
         let v84 = &inputs[1];
-        let buf = whole_image(v84);
-        let vts = vtables(v84, &buf);
+        let vts = vtables(v84);
         let (_, slots) = vts
             .iter()
             .find(|(s, sl)| *s <= 0x78F16C && 0x78F16C < *s + sl.len() * 4)
@@ -1312,8 +1362,7 @@ mod tests {
         let v951 = open_real(&i951, "v95.1");
 
         let target_entry = crate::sigmaker::identity::enclosing_function(&v91, 0x5BCCEF);
-        let buf = whole_image(&v91);
-        let vts = vtables(&v91, &buf);
+        let vts = vtables(&v91);
         let (_, slots) = vts
             .iter()
             .find(|(_, slots)| {
@@ -1427,8 +1476,7 @@ mod tests {
         let v951 = open_real(&i951, "v95.1");
 
         let target_entry = crate::sigmaker::identity::enclosing_function(&v91, 0x5BCCEF);
-        let buf = whole_image(&v91);
-        let vts = vtables(&v91, &buf);
+        let vts = vtables(&v91);
         let (start, _) = vts
             .iter()
             .find(|(_, slots)| {
@@ -1495,8 +1543,7 @@ mod tests {
         let v84i = FileImage::open(&path).expect("open v84");
         let v84 = open_real(&v84i, "v84");
 
-        let buf = whole_image(&v84);
-        let vts = vtables(&v84, &buf);
+        let vts = vtables(&v84);
         let (_, slots) = vts
             .iter()
             .find(|(s, sl)| *s <= 0x78F16C && 0x78F16C < *s + sl.len() * 4)

@@ -64,6 +64,7 @@ fn input_of<'a>(label: &str, img: &'a FileImage) -> ImageInput<'a> {
         packed: pack.likely_packed,
         pack_reasons: pack.reasons,
         reloc: Some(img),
+        index: Default::default(),
     }
 }
 

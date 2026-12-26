@@ -1281,3 +1281,37 @@ const SIG_LIVE_I18N = {
   },
 };
 Object.keys(SIG_LIVE_I18N).forEach((lang) => Object.assign(I18N[lang], SIG_LIVE_I18N[lang]));
+
+const FILE_SCAN_I18N = {
+  en: {
+    "ws.scanFile": "Scan a file", "ws.clientFile": "Client file", "ws.clientFilePh": "Path to a client .exe",
+    "ws.pickClientTitle": "Pick a client file", "toast.enterFile": "Pick a client file to scan.",
+    "asm.needProcess": "Assembly search runs against a running process. Turn off Scan a file first.",
+    "foot.scanningFileSub": "Reading the client file's sections.",
+  },
+  ja: {
+    "ws.scanFile": "ファイルをスキャン", "ws.clientFile": "クライアントファイル", "ws.clientFilePh": "クライアント .exe のパス",
+    "ws.pickClientTitle": "クライアントファイルを選択", "toast.enterFile": "スキャンするクライアントファイルを選択してください。",
+    "asm.needProcess": "アセンブリ検索は実行中のプロセスが対象です。先に「ファイルをスキャン」をオフにしてください。",
+    "foot.scanningFileSub": "クライアントファイルのセクションを読み取り中。",
+  },
+  zh: {
+    "ws.scanFile": "扫描文件", "ws.clientFile": "客户端文件", "ws.clientFilePh": "客户端 .exe 的路径",
+    "ws.pickClientTitle": "选择客户端文件", "toast.enterFile": "请选择要扫描的客户端文件。",
+    "asm.needProcess": "汇编搜索只能针对正在运行的进程。请先关闭“扫描文件”。",
+    "foot.scanningFileSub": "正在读取客户端文件的节。",
+  },
+  ko: {
+    "ws.scanFile": "파일 스캔", "ws.clientFile": "클라이언트 파일", "ws.clientFilePh": "클라이언트 .exe 경로",
+    "ws.pickClientTitle": "클라이언트 파일 선택", "toast.enterFile": "스캔할 클라이언트 파일을 선택하세요.",
+    "asm.needProcess": "어셈블리 검색은 실행 중인 프로세스를 대상으로 합니다. 먼저 '파일 스캔'을 끄세요.",
+    "foot.scanningFileSub": "클라이언트 파일의 섹션을 읽는 중.",
+  },
+  he: {
+    "ws.scanFile": "סרוק קובץ", "ws.clientFile": "קובץ לקוח", "ws.clientFilePh": "נתיב לקובץ ה-exe של הלקוח",
+    "ws.pickClientTitle": "בחר קובץ לקוח", "toast.enterFile": "בחר קובץ לקוח לסריקה.",
+    "asm.needProcess": "חיפוש אסמבלי פועל מול תהליך רץ. כבה קודם את 'סרוק קובץ'.",
+    "foot.scanningFileSub": "קורא את המקטעים של קובץ הלקוח.",
+  },
+};
+Object.keys(FILE_SCAN_I18N).forEach((lang) => Object.assign(I18N[lang], FILE_SCAN_I18N[lang]));

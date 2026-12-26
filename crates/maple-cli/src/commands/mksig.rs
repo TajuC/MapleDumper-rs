@@ -78,9 +78,14 @@ pub(crate) fn cmd_mksig(m: MksigArgs) -> Result<ExitKind, CliError> {
     if has_sig == has_ref {
         return Err("provide exactly one of --sig OR (--ref + --rva)".into());
     }
-    if let Some(aob) = &m.sig {
-        maple_core::try_signature_from_aob(aob).map_err(|e| format!("invalid --sig: {e}"))?;
-    }
+    let sig = match &m.sig {
+        Some(line) => Some(
+            maple_core::signature_line(line)
+                .map(|(_, aob)| aob)
+                .map_err(|e| format!("invalid --sig: {e}"))?,
+        ),
+        None => None,
+    };
 
     let images: Vec<FileImage> = clients
         .iter()
@@ -99,26 +104,11 @@ pub(crate) fn cmd_mksig(m: MksigArgs) -> Result<ExitKind, CliError> {
         }
     }
 
-    let mut inputs = Vec::with_capacity(images.len());
-    for (k, img) in images.iter().enumerate() {
-        inputs.push(ImageInput {
-            label: file_label(&clients[k]),
-            source: img,
-            base: img.base(),
-            size: img.size(),
-            code_regions: img.code_regions(),
-            regions: img.regions(),
-            import: img.import_range(),
-            arch: img.arch(),
-            code_hash: img.code_hash(),
-            packed: reports[k].likely_packed,
-            pack_reasons: reports[k].reasons.clone(),
-            reloc: Some(img),
-        });
-    }
+    let labels = clients.iter().map(|p| file_label(p)).collect();
+    let inputs = ImageInput::clients(&images, labels, reports);
 
-    let spec = if let Some(aob) = &m.sig {
-        TargetSpec::Aob(aob.clone())
+    let spec = if let Some(aob) = sig {
+        TargetSpec::Aob(aob)
     } else {
         let rva = parse_hex_opt(&m.rva)?.ok_or("--rva <hex> is required with --ref")? as u64;
         let ref_path = m.ref_path.as_ref().ok_or("--ref <exe> is required")?;
@@ -173,21 +163,8 @@ pub(crate) fn cmd_mksig(m: MksigArgs) -> Result<ExitKind, CliError> {
                 .collect::<Result<_, _>>()?;
             let neg_inputs: Vec<ImageInput> = neg_images
                 .iter()
-                .enumerate()
-                .map(|(k, img)| ImageInput {
-                    label: file_label(&neg_paths[k]),
-                    source: img,
-                    base: img.base(),
-                    size: img.size(),
-                    code_regions: img.code_regions(),
-                    regions: img.regions(),
-                    import: img.import_range(),
-                    arch: img.arch(),
-                    code_hash: img.code_hash(),
-                    packed: false,
-                    pack_reasons: Vec::new(),
-                    reloc: Some(img),
-                })
+                .zip(&neg_paths)
+                .map(|(img, p)| ImageInput::of_file(file_label(p), img))
                 .collect();
             negative_corpus_hits(&chosen.aob, &neg_inputs)
         }

@@ -11,7 +11,7 @@ use maple_core::{
     FileImage, FunctionInsight, ImageInput, ModuleSnapshot, NegativeEvidence, SigCandidate,
     SigOptions, SigReport, SigStage, TargetSpec, apply_negatives, generate_cross_with_progress,
     generate_with_progress, inspect_function, make_string_anchor, negative_corpus_hits,
-    try_signature_from_aob,
+    signature_line,
 };
 use tauri::Emitter;
 
@@ -413,28 +413,6 @@ fn enrich_report(
     view
 }
 
-fn image_input(
-    label: String,
-    img: &FileImage,
-    packed: bool,
-    reasons: Vec<String>,
-) -> ImageInput<'_> {
-    ImageInput {
-        label,
-        source: img,
-        base: img.base(),
-        size: img.size(),
-        code_regions: img.code_regions(),
-        regions: img.regions(),
-        import: img.import_range(),
-        arch: img.arch(),
-        code_hash: img.code_hash(),
-        packed,
-        pack_reasons: reasons,
-        reloc: Some(img),
-    }
-}
-
 #[tauri::command]
 pub fn inspect_pe(path: String) -> Result<PeInfoView, String> {
     let img = FileImage::open(std::path::Path::new(&path)).map_err(|e| e.to_string())?;
@@ -531,12 +509,11 @@ fn insight_view(i: &FunctionInsight, base: usize) -> FunctionInsightView {
 #[tauri::command]
 pub fn inspect_address(path: String, rva: String) -> Result<FunctionInsightView, String> {
     let img = FileImage::open(std::path::Path::new(&path)).map_err(|e| e.to_string())?;
-    let report = img.pack_report();
     let name = std::path::Path::new(&path)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.clone());
-    let input = image_input(name, &img, report.likely_packed, report.reasons);
+    let input = ImageInput::of_file(name, &img);
     let clean = rva.trim().trim_start_matches("0x").trim_start_matches("0X");
     let rva_n = usize::from_str_radix(clean, 16).map_err(|_| format!("invalid address: {rva}"))?;
     if rva_n >= img.size() {
@@ -739,18 +716,8 @@ fn run_generate_signature(
     emit("pack", String::new(), 0, 0, 0);
     let reports: Vec<_> = images.iter().map(FileImage::pack_report).collect();
 
-    let mut inputs: Vec<ImageInput> = images
-        .iter()
-        .enumerate()
-        .map(|(k, img)| {
-            image_input(
-                label_of(&req.clients[k]),
-                img,
-                reports[k].likely_packed,
-                reports[k].reasons.clone(),
-            )
-        })
-        .collect();
+    let labels = req.clients.iter().map(|p| label_of(p)).collect();
+    let mut inputs = ImageInput::clients(&images, labels, reports);
     let live_index = inputs.len();
     if let Some(cap) = &live {
         inputs.push(cap.snapshot.image_input(format!("{} (live)", cap.module)));
@@ -766,7 +733,7 @@ fn run_generate_signature(
     let neg_inputs: Vec<ImageInput> = neg_images
         .iter()
         .zip(&req.negatives)
-        .map(|(img, p)| image_input(label_of(p), img, false, Vec::new()))
+        .map(|(img, p)| ImageInput::of_file(label_of(p), img))
         .collect();
 
     // The reference image, the RVA inside it, and the label the job is reported under.
@@ -806,14 +773,14 @@ fn run_generate_signature(
         };
         let result = match job {
             SigJob::Aob { sig } => {
-                let sig = sig.trim().to_string();
-                match try_signature_from_aob(&sig) {
-                    Err(e) => job_error(sig.clone(), format!("invalid signature: {e}")),
-                    Ok(_) => {
+                let line = sig.trim().to_string();
+                match signature_line(&line) {
+                    Err(e) => job_error(line, format!("invalid signature: {e}")),
+                    Ok((name, sig)) => {
                         let spec = TargetSpec::Aob(sig.clone());
                         let report = generate_with_progress(&inputs, &spec, &opts, &mut on_stage);
                         SigJobResultView {
-                            label: sig,
+                            label: name.map_or_else(|| sig.clone(), |n| format!("{n} = {sig}")),
                             report: Some(enrich_report(
                                 &report,
                                 &inputs,
@@ -848,11 +815,11 @@ fn run_generate_signature(
                 reference,
                 rva,
             } => {
-                let sig = sig.trim().to_string();
-                let aob_ok = try_signature_from_aob(&sig)
-                    .map(|_| ())
+                let parsed = signature_line(sig.trim())
+                    .map(|(_, aob)| aob)
                     .map_err(|e| format!("invalid signature: {e}"));
-                match aob_ok.and_then(|()| resolve(reference, rva)) {
+                let sig = parsed.clone().unwrap_or_else(|_| sig.trim().to_string());
+                match parsed.and_then(|_| resolve(reference, rva)) {
                     Ok((idx, rva_val, label)) => {
                         let cr = generate_cross_with_progress(
                             &inputs,

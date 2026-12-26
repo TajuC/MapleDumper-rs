@@ -56,6 +56,7 @@ fn graph_alignment_propagates_beyond_seeds_and_is_reverse_consistent() {
             packed: pack.likely_packed,
             pack_reasons: pack.reasons,
             reloc: None,
+            index: Default::default(),
         }
     }
     let i83 = FileImage::open(&dir.join(names[0])).expect("open v83");
@@ -167,6 +168,7 @@ fn graph_seed_densification_across_v95_is_measured_and_reverse_consistent() {
             packed: pack.likely_packed,
             pack_reasons: pack.reasons,
             reloc: None,
+            index: Default::default(),
         }
     }
     let imgs: Vec<FileImage> = names
@@ -261,6 +263,8 @@ fn graph_seed_densification_across_v95_is_measured_and_reverse_consistent() {
             .iter()
             .filter_map(|(fa, a)| imports::resolve_import_anchor(tgt, a).map(|fb| (*fa, fb)))
             .collect();
+        let values: Vec<u64> = const_anchors.iter().map(|(_, a)| a.value).collect();
+        lookup::constant_uses(tgt, &values);
         let s_const: Vec<(usize, usize)> = const_anchors
             .iter()
             .filter_map(|(fa, a)| {
@@ -329,12 +333,13 @@ fn fingerprint_scan_is_byte_equivalent_to_the_naive_decode_on_real_gms() {
             packed: pack.likely_packed,
             pack_reasons: pack.reasons,
             reloc: None,
+            index: Default::default(),
         }
     }
     for name in names {
         let fi = FileImage::open(&dir.join(name)).expect("open build");
         let img = mk(name, &fi);
-        match identity::fingerprint_scan_divergence(&img) {
+        match fingerprint::fingerprint_scan_divergence(&img) {
             None => eprintln!("{name}: fast scan identical to the naive decode at every boundary"),
             Some((rva, naive, streamed)) => panic!(
                 "{name}: fingerprint scan diverged at rva {rva:#x}: naive {naive} vs streamed {streamed}"
@@ -373,6 +378,7 @@ fn inspect_function_populates_on_real_gms() {
         packed: pack.likely_packed,
         pack_reasons: pack.reasons,
         reloc: None,
+        index: Default::default(),
     };
     let insight = super::inspect_function(&img, 0x4D_6D95);
     eprintln!(
@@ -474,6 +480,7 @@ fn cross_version_relocation_coverage_and_false_positive_sweep() {
             packed: pack.likely_packed,
             pack_reasons: pack.reasons,
             reloc: None,
+            index: Default::default(),
         }
     }
     let imgs: Vec<FileImage> = chain_names
@@ -492,7 +499,7 @@ fn cross_version_relocation_coverage_and_false_positive_sweep() {
 
     let enc = |img: &ImageInput, rva: usize| identity::enclosing_function(img, rva);
     let validate = |img: &ImageInput, r: usize| {
-        single_build_aob(img, r, &opts).is_some_and(|aob| aob::aob_unique_at(img, None, &aob, r))
+        single_build_aob(img, r, &opts).is_some_and(|aob| aob::aob_unique_at(img, &aob, r))
     };
 
     // The population: distinct v83 function entries (every E8 rel32 call target landing in code), and
@@ -1247,6 +1254,7 @@ fn scoring_grade_calibration_on_real_gms() {
             packed: pack.likely_packed,
             pack_reasons: pack.reasons,
             reloc: None,
+            index: Default::default(),
         }
     }
     let imgs: Vec<FileImage> = names
@@ -1372,6 +1380,7 @@ fn fingerprint_relocation_on_real_gms_v83_to_v84_is_measured_and_honest() {
             packed: pack.likely_packed,
             pack_reasons: pack.reasons,
             reloc: None,
+            index: Default::default(),
         }
     }
     let v83 = mk("v83", &v83_img);
@@ -1460,6 +1469,7 @@ fn encoding_relocation_on_real_gms_is_unique_on_v84_and_declines_on_recompile() 
             packed: pack.likely_packed,
             pack_reasons: pack.reasons,
             reloc: None,
+            index: Default::default(),
         }
     }
     let v83_img = FileImage::open(&paths[0]).expect("open v83");
@@ -1471,17 +1481,17 @@ fn encoding_relocation_on_real_gms_is_unique_on_v84_and_declines_on_recompile() 
 
     // The reference encoding stream is taken AT the byte-AOB site (a mid-function, prologue-less,
     // vtable-reached location), not walked back to a prologue.
-    let reference = encoding::encoding_stream(&v83, 0x4D6D95);
+    let reference = encoding::Reference::new(&v83, 0x4D6D95);
     assert!(
-        reference.len() >= ENC_MIN_STREAM,
+        reference.tokens().len() >= ENC_MIN_STREAM,
         "reference stream too short"
     );
 
     // v83 -> v84: the true site is the unique high match.
-    let (rva, sim, runner, ties) =
+    let (rva, sim, runner) =
         encoding::best_encoding_match(&v84, &reference).expect("an encoding match in v84");
     eprintln!(
-        "v84: enc best 0x{rva:X} sim {sim:.4} runner {runner:.4} margin {:+.4} ties {ties}",
+        "v84: enc best 0x{rva:X} sim {sim:.4} runner {runner:.4} margin {:+.4}",
         sim - runner
     );
     assert_eq!(
@@ -1492,10 +1502,6 @@ fn encoding_relocation_on_real_gms_is_unique_on_v84_and_declines_on_recompile() 
         sim >= ENC_MIN_SIMILARITY,
         "true site encoding sim {sim:.4} below the bar"
     );
-    assert_eq!(
-        ties, 1,
-        "the true site must be the sole top window (no sibling tie)"
-    );
     assert!(
         sim - runner >= ENC_MIN_MARGIN,
         "encoding margin {:.4} below the bar",
@@ -1504,9 +1510,9 @@ fn encoding_relocation_on_real_gms_is_unique_on_v84_and_declines_on_recompile() 
 
     // v84 -> v88: a real recompile. Whatever the best is, it must NOT pass the confident-unique bar.
     let v88_confident =
-        encoding::best_encoding_match(&v88, &reference).is_some_and(|(_, sim, runner, ties)| {
-            eprintln!("v88: enc best sim {sim:.4} runner {runner:.4} ties {ties}");
-            sim >= ENC_MIN_SIMILARITY && ties == 1 && sim - runner >= ENC_MIN_MARGIN
+        encoding::best_encoding_match(&v88, &reference).is_some_and(|(_, sim, runner)| {
+            eprintln!("v88: enc best sim {sim:.4} runner {runner:.4}");
+            sim >= ENC_MIN_SIMILARITY && sim - runner >= ENC_MIN_MARGIN
         });
     assert!(
         !v88_confident,
@@ -1569,6 +1575,7 @@ fn string_anchor_mints_a_working_aob_across_a_real_recompile() {
             packed: pack.likely_packed,
             pack_reasons: pack.reasons,
             reloc: None,
+            index: Default::default(),
         }
     }
     let i83 = FileImage::open(&p83).expect("open v83");
@@ -1580,7 +1587,7 @@ fn string_anchor_mints_a_working_aob_across_a_real_recompile() {
         crate::pattern::try_signature_from_aob(aob)
             .ok()
             .and_then(|s| CompiledPattern::new(&s))
-            .map(|p| CodeCache::build(img).locate(&p).0)
+            .map(|p| img.locate(&p).0)
             .unwrap_or(0)
     };
 
@@ -1682,6 +1689,7 @@ fn import_anchor_relocates_a_network_function_across_a_real_recompile() {
             packed: pack.likely_packed,
             pack_reasons: pack.reasons,
             reloc: None,
+            index: Default::default(),
         }
     }
     let i84 = FileImage::open(&p84).expect("open v84");
@@ -1715,7 +1723,7 @@ fn import_anchor_relocates_a_network_function_across_a_real_recompile() {
     let sig = crate::pattern::try_signature_from_aob(&aob88).unwrap();
     let pat = CompiledPattern::new(&sig).unwrap();
     assert_eq!(
-        CodeCache::build(&v88).locate(&pat).0,
+        v88.locate(&pat).0,
         1,
         "the minted v88 AOB must uniquely match v88"
     );
@@ -1754,6 +1762,7 @@ fn degenerate_target_yields_a_v88_shortlist_on_real_gms() {
             packed: pack.likely_packed,
             pack_reasons: pack.reasons,
             reloc: None,
+            index: Default::default(),
         }
     }
     let i84 = FileImage::open(&p84).expect("open v84");
@@ -1826,6 +1835,7 @@ fn vtable_relocation_reports_version_ranges_on_real_gms() {
             packed: pack.likely_packed,
             pack_reasons: pack.reasons,
             reloc: None,
+            index: Default::default(),
         }
     }
     let imgs: Vec<FileImage> = paths.iter().map(|p| FileImage::open(p).unwrap()).collect();
@@ -1859,7 +1869,7 @@ fn vtable_relocation_reports_version_ranges_on_real_gms() {
         "expected at least v83/v84/v88 pinned, got {pinned}"
     );
 
-    let ranges = collapse_aob_ranges(&inputs, &cand.per_version, &[]);
+    let ranges = collapse_aob_ranges(&inputs, &cand.per_version);
     eprintln!("version coverage:");
     for r in &ranges {
         eprintln!(
@@ -1916,6 +1926,7 @@ fn probe_v91_to_v95_handles_for_the_clean_method() {
             packed: pack.likely_packed,
             pack_reasons: pack.reasons,
             reloc: None,
+            index: Default::default(),
         }
     }
     let i91 = FileImage::open(&dir.join(needed[0])).unwrap();
@@ -2019,6 +2030,7 @@ fn automated_v91_to_v95_aobs_via_string_anchor() {
             packed: pack.likely_packed,
             pack_reasons: pack.reasons,
             reloc: None,
+            index: Default::default(),
         }
     }
     let i91 = FileImage::open(&dir.join("GMS_v91.1_U_DEVM.exe")).unwrap();
@@ -2057,7 +2069,7 @@ fn automated_v91_to_v95_aobs_via_string_anchor() {
         let Some(aob) = single_build_aob(&v951, v95rva, &opts) else {
             continue;
         };
-        if aob::aob_unique_at(&v951, None, &aob, v95rva) {
+        if aob::aob_unique_at(&v951, &aob, v95rva) {
             ok += 1;
             if shown < 6 {
                 shown += 1;
@@ -2110,6 +2122,7 @@ fn caller_relative_bridges_non_string_functions_v91_to_v95() {
             packed: pack.likely_packed,
             pack_reasons: pack.reasons,
             reloc: None,
+            index: Default::default(),
         }
     }
     let i91 = FileImage::open(&dir.join("GMS_v91.1_U_DEVM.exe")).unwrap();
@@ -2188,7 +2201,7 @@ fn caller_relative_bridges_non_string_functions_v91_to_v95() {
             let Some(aob) = single_build_aob(&v951, v95rva, &opts) else {
                 continue;
             };
-            if aob::aob_unique_at(&v951, None, &aob, v95rva) {
+            if aob::aob_unique_at(&v951, &aob, v95rva) {
                 ok += 1;
                 if shown < 6 {
                     shown += 1;
@@ -2245,6 +2258,7 @@ fn ensemble_relocation_holds_the_fp_floor_on_real_gms() {
             packed: pack.likely_packed,
             pack_reasons: pack.reasons,
             reloc: None,
+            index: Default::default(),
         }
     }
     let i83 = FileImage::open(&dir.join(names[0])).unwrap();
@@ -2374,6 +2388,7 @@ fn data_flow_strands_separate_true_twins_from_impostors() {
             packed: pack.likely_packed,
             pack_reasons: pack.reasons,
             reloc: None,
+            index: Default::default(),
         }
     }
     let i83 = FileImage::open(&dir.join(names[0])).expect("v83");

@@ -62,6 +62,13 @@ pub(crate) struct AttachArgs {
 pub(crate) struct ScanArgs {
     #[command(flatten)]
     pub(crate) attach: AttachArgs,
+    /// Scan a client binary on disk instead of attaching to a running process
+    #[arg(
+        long,
+        value_name = "EXE",
+        conflicts_with_all = ["process", "class", "pid", "module", "no_wait", "timeout"]
+    )]
+    pub(crate) file: Option<PathBuf>,
     /// Pattern file (default: patterns.txt)
     #[arg(long, value_name = "FILE")]
     pub(crate) patterns: Option<PathBuf>,

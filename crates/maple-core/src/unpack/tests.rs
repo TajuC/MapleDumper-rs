@@ -460,3 +460,79 @@ fn real_269_golden() {
         "production clean is reproducible"
     );
 }
+
+#[test]
+fn a_dump_is_told_apart_from_a_packed_client_and_a_plain_image() {
+    let dump = build_image(false);
+    let reasons = dump_evidence(&dump).expect("entry point in .text marks a dump");
+    assert!(reasons[0].contains("0x1000") && reasons[0].contains(".text"));
+    assert!(reasons.iter().any(|r| r.contains(".SCY")));
+    assert!(reasons.iter().any(|r| r.contains(".themida")));
+
+    let mut packed = dump.clone();
+    w32(&mut packed, 0x98 + 16, 0x9010);
+    assert_eq!(
+        dump_evidence(&packed),
+        None,
+        "entry in .boot is still packed"
+    );
+
+    let cleaned = clean_bytes(&dump, &CleanOptions::default()).unwrap().data;
+    assert_eq!(dump_evidence(&cleaned), None, "no packer sections left");
+    assert_eq!(dump_evidence(b"not a pe"), None);
+}
+
+#[test]
+fn unpacking_a_dump_cleans_it_directly_without_any_dumper() {
+    let dir = std::env::temp_dir().join(format!("mapledumper_dump_route_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("client_dump.exe");
+    std::fs::write(&input, build_image(false)).unwrap();
+    let missing = dir.join("no-such-dumper.exe");
+
+    for native in [true, false] {
+        let out = dir.join(format!("out_{native}.exe"));
+        let mut lines = Vec::new();
+        let mut on = |p: Progress| {
+            if let Progress::Line(l) = p {
+                lines.push(l.to_string());
+            }
+        };
+        let report = if native {
+            run_native_dumper(&input, &out, Some(&missing), None, &mut on)
+        } else {
+            unpack_to_path(
+                &input,
+                &out,
+                &CleanOptions::default(),
+                Some(&missing),
+                None,
+                &mut on,
+            )
+        }
+        .unwrap();
+        assert!(report.gates_pass && out.is_file());
+        assert_eq!(report.verify.text_ref.as_deref(), Some("input dump"));
+        assert!(lines[0].contains("already unpacked"), "{lines:?}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn a_dump_is_not_flagged_as_packed_for_signature_work() {
+    let dir = std::env::temp_dir().join(format!("mapledumper_dump_pack_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dump_path = dir.join("dump.exe");
+    std::fs::write(&dump_path, build_image(false)).unwrap();
+    let mut packed = build_image(false);
+    w32(&mut packed, 0x98 + 16, 0x9010);
+    let packed_path = dir.join("packed.exe");
+    std::fs::write(&packed_path, packed).unwrap();
+
+    let dump = crate::FileImage::open(&dump_path).unwrap().pack_report();
+    assert!(!dump.likely_packed, "{:?}", dump.reasons);
+    let packed = crate::FileImage::open(&packed_path).unwrap().pack_report();
+    assert!(packed.likely_packed);
+    std::fs::remove_dir_all(&dir).ok();
+}

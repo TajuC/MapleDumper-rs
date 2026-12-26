@@ -1,7 +1,7 @@
-use crate::engine::{ReadGap, read_range};
-use crate::memory::{MemorySource, Region};
+use crate::engine::ReadGap;
+use crate::memory::{self, MemorySource, Region};
 use crate::pattern::Arch;
-use iced_x86::{Decoder, DecoderOptions, Formatter, Instruction, NasmFormatter};
+use iced_x86::{Decoder, DecoderOptions, Formatter, Instruction, NasmFormatter, OpKind};
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -50,6 +50,23 @@ fn normalize(text: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     collapsed.replace(", ", ",").replace(" ,", ",")
+}
+
+// `normalize` for the formatter's plain ASCII output, into a buffer that is used again and again.
+fn normalize_ascii(text: &str, out: &mut Vec<u8>) {
+    out.clear();
+    let mut gap = false;
+    for b in text.bytes() {
+        if b.is_ascii_whitespace() {
+            gap = true;
+            continue;
+        }
+        if gap && b != b',' && out.last().is_some_and(|&last| last != b',') {
+            out.push(b' ');
+        }
+        gap = false;
+        out.push(b.to_ascii_lowercase());
+    }
 }
 
 fn compile_line(raw: &str) -> LineMatcher {
@@ -204,33 +221,35 @@ fn assembly_scan_with<S: MemorySource + Sync>(
     let read_gaps = std::sync::Mutex::new(Vec::<ReadGap>::new());
     let mut hits: Vec<AsmHit> = units
         .par_iter()
-        .flat_map_iter(|&(read_base, accept_start, accept_end, read_len)| {
-            if cancel.load(Ordering::Relaxed) {
-                return Vec::new().into_iter();
-            }
-            let buf = read_range(source, read_base, read_len);
-            if buf.len() < read_len
-                && let Ok(mut gaps) = read_gaps.lock()
-            {
-                gaps.push(ReadGap {
-                    base: read_base,
-                    requested: read_len,
-                    got: buf.len(),
-                });
-            }
-            scan_unit(
-                &buf,
-                read_base as u64,
-                accept_start,
-                accept_end,
-                module_base,
-                bitness,
-                patterns,
-                n,
-                cancel,
-            )
-            .into_iter()
-        })
+        .map_init(
+            || (Vec::new(), LineMatches::new(patterns)),
+            |(scratch, matches), &(read_base, accept_start, accept_end, read_len)| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                let buf = memory::window_once(source, read_base, read_len, scratch);
+                if buf.len() < read_len
+                    && let Ok(mut gaps) = read_gaps.lock()
+                {
+                    gaps.push(ReadGap {
+                        base: read_base,
+                        requested: read_len,
+                        got: buf.len(),
+                    });
+                }
+                scan_unit(
+                    buf,
+                    read_base as u64,
+                    accept_start,
+                    accept_end,
+                    module_base,
+                    bitness,
+                    matches,
+                    cancel,
+                )
+            },
+        )
+        .flatten_iter()
         .collect();
     hits.sort_by_key(|h| h.address);
     hits.dedup_by_key(|h| h.address);
@@ -241,6 +260,78 @@ fn assembly_scan_with<S: MemorySource + Sync>(
     AsmScanResult { hits, read_gaps }
 }
 
+/// Tells which lines of a pattern an instruction's text matches. Producing the text costs far more than
+/// decoding, and code repeats the same few instructions over and over, so the answer is remembered for
+/// those whose text depends on nothing but their bytes.
+struct LineMatches<'p> {
+    lines: &'p [LineMatcher],
+    formatter: NasmFormatter,
+    raw: String,
+    text: Vec<u8>,
+    // By a hash of the instruction's bytes: those bytes and their length, and a bit per matching line.
+    known: Vec<(u64, u64)>,
+}
+
+impl<'p> LineMatches<'p> {
+    const SLOT_BITS: u32 = 13;
+    // The most lines a remembered answer has bits for.
+    const MASKED: usize = 64;
+
+    fn new(patterns: &'p AsmPattern) -> Self {
+        Self {
+            lines: &patterns.lines,
+            formatter: NasmFormatter::new(),
+            raw: String::new(),
+            text: Vec::new(),
+            known: vec![(0, 0); 1 << Self::SLOT_BITS],
+        }
+    }
+
+    fn text(&mut self, instr: &Instruction) -> &[u8] {
+        self.raw.clear();
+        self.formatter.format(instr, &mut self.raw);
+        normalize_ascii(&self.raw, &mut self.text);
+        &self.text
+    }
+
+    /// The lines among the first [`Self::MASKED`] that `instr`, encoded as `bytes`, matches.
+    fn mask(&mut self, instr: &Instruction, bytes: &[u8]) -> u64 {
+        // A branch or RIP-relative operand is printed as the address it lands on, which differs from
+        // place to place.
+        let placed = instr.is_ip_rel_memory_operand()
+            || matches!(
+                instr.op0_kind(),
+                OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+            );
+        let key = (!placed && bytes.len() < 8).then(|| {
+            let mut key = [0u8; 8];
+            key[..bytes.len()].copy_from_slice(bytes);
+            key[7] = bytes.len() as u8;
+            u64::from_le_bytes(key)
+        });
+        let slot = key.map(|key| {
+            (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - Self::SLOT_BITS)) as usize
+        });
+        if let (Some(key), Some(slot)) = (key, slot)
+            && self.known[slot].0 == key
+        {
+            return self.known[slot].1;
+        }
+        self.text(instr);
+        let mask = self
+            .lines
+            .iter()
+            .take(Self::MASKED)
+            .enumerate()
+            .filter(|(_, line)| line.matches(&self.text))
+            .fold(0, |mask, (k, _)| mask | 1 << k);
+        if let (Some(key), Some(slot)) = (key, slot) {
+            self.known[slot] = (key, mask);
+        }
+        mask
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_unit(
     buf: &[u8],
@@ -249,63 +340,85 @@ fn scan_unit(
     accept_end: u64,
     module_base: u64,
     bitness: u32,
-    patterns: &AsmPattern,
-    n: usize,
+    matches: &mut LineMatches,
     cancel: &AtomicBool,
 ) -> Vec<AsmHit> {
-    let mut items: Vec<(u64, usize, String)> = Vec::new();
+    let n = matches.lines.len();
     let mut decoder = Decoder::with_ip(bitness, buf, read_base, DecoderOptions::NONE);
-    let mut formatter = NasmFormatter::new();
     let mut instr = Instruction::default();
-    let mut text = String::new();
     let mut count = 0u32;
+    // Sequences under way: where each began, and how many lines it has matched so far. All of them are
+    // unbroken up to `end`, where the last instruction stopped.
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    let mut end = 0;
+    let mut complete: Vec<usize> = Vec::new();
     while decoder.can_decode() {
         count = count.wrapping_add(1);
         if count.is_multiple_of(4096) && cancel.load(Ordering::Relaxed) {
             return Vec::new();
         }
-        let start_pos = decoder.position();
+        let at = decoder.position();
         decoder.decode_out(&mut instr);
         if instr.is_invalid() {
             // resync one byte past the start of the bad instruction so code after a data island is
             // still scanned, instead of abandoning the rest of the chunk
-            if decoder.set_position(start_pos + 1).is_err() {
+            if decoder.set_position(at + 1).is_err() {
                 break;
             }
-            decoder.set_ip(read_base + (start_pos + 1) as u64);
+            decoder.set_ip(read_base + (at + 1) as u64);
             continue;
         }
-        text.clear();
-        formatter.format(&instr, &mut text);
-        items.push((instr.ip(), instr.len(), normalize(&text)));
-    }
-
-    let mut hits = Vec::new();
-    for i in 0..items.len() {
-        if items[i].0 < accept_start || items[i].0 >= accept_end {
+        if at != end {
+            open.clear();
+        }
+        end = at + instr.len();
+        let begins = (accept_start..accept_end).contains(&instr.ip());
+        if open.is_empty() && !begins {
+            if instr.ip() >= accept_end {
+                break;
+            }
             continue;
         }
-        if i + n > items.len() {
-            break;
+        let mask = matches.mask(&instr, &buf[at..end]);
+        if begins {
+            open.push((at, 0));
         }
-        let contiguous = (i..i + n - 1).all(|k| items[k].0 + items[k].1 as u64 == items[k + 1].0);
-        if !contiguous {
-            continue;
-        }
-        if !(0..n).all(|k| patterns.lines[k].matches(items[i + k].2.as_bytes())) {
-            continue;
-        }
-        let start_off = (items[i].0 - read_base) as usize;
-        let last = &items[i + n - 1];
-        let end_off = (last.0 + last.1 as u64 - read_base) as usize;
-        hits.push(AsmHit {
-            rva: items[i].0 - module_base,
-            address: items[i].0,
-            bytes: buf[start_off..end_off].to_vec(),
-            lines: (0..n).map(|k| items[i + k].2.clone()).collect(),
+        open.retain_mut(|(start, matched)| {
+            let line = *matched;
+            let fits = if line < LineMatches::MASKED {
+                mask >> line & 1 == 1
+            } else {
+                matches.text(&instr);
+                matches.lines[line].matches(&matches.text)
+            };
+            *matched += 1;
+            if fits && *matched == n {
+                complete.push(*start);
+            }
+            fits && *matched < n
         });
     }
-    hits
+
+    complete
+        .into_iter()
+        .map(|start| {
+            let address = read_base + start as u64;
+            let mut decoder =
+                Decoder::with_ip(bitness, &buf[start..], address, DecoderOptions::NONE);
+            let lines = (0..n)
+                .map(|_| {
+                    decoder.decode_out(&mut instr);
+                    String::from_utf8_lossy(matches.text(&instr)).into_owned()
+                })
+                .collect();
+            AsmHit {
+                rva: address - module_base,
+                address,
+                bytes: buf[start..start + decoder.position()].to_vec(),
+                lines,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -330,6 +443,43 @@ mod tests {
         assert!(compile_line("^push$").matches(b"push"));
         assert!(!compile_line("^push$").matches(b"push rax"));
         assert!(compile_line("test eax, eax").matches(b"test eax,eax"));
+    }
+
+    #[test]
+    fn formatter_output_is_normalized_like_pattern_text() {
+        let mut rng = 0x1357_9BDF_0246_8ACEu64;
+        let mut out = Vec::new();
+        for _ in 0..5000 {
+            let text: String = (0..rng % 12)
+                .map(|k| {
+                    rng = rng.rotate_left(7).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k;
+                    ['a', 'Z', ',', ' ', '\t', '['][(rng >> 40) as usize % 6]
+                })
+                .collect();
+            normalize_ascii(&text, &mut out);
+            assert_eq!(out, normalize(&text).as_bytes(), "{text:?}");
+            rng = rng.wrapping_add(0x1234_5678_9ABC_DEF1);
+        }
+    }
+
+    #[test]
+    fn a_long_sequence_matches_past_the_lines_a_mask_can_hold() {
+        // Alternating pushes, 70 lines long, in a run of 100: every even start with room for all lines.
+        let blob: Vec<u8> = (0..100)
+            .map(|i| if i % 2 == 0 { 0x50 } else { 0x51 })
+            .collect();
+        let text = ["push rax", "push rcx"].repeat(35).join("\n");
+        let src = BufferSource::new(0x1000, blob);
+        let regions = [Region {
+            base: 0x1000,
+            size: 100,
+        }];
+        let cancel = AtomicBool::new(false);
+        let hits = assembly_scan(&src, 0x1000, &regions, Arch::X64, &pat(&text), &cancel).hits;
+        let found: Vec<u64> = hits.iter().map(|h| h.rva).collect();
+        assert_eq!(found, (0..=30).step_by(2).collect::<Vec<u64>>());
+        assert_eq!(hits[0].lines.len(), 70);
+        assert_eq!(hits[0].bytes.len(), 70);
     }
 
     #[test]

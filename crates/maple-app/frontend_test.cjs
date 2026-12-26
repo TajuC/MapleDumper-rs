@@ -32,7 +32,11 @@ function makeEl() {
 
 const els = {};
 const byId = (id) => (els[id] ||= makeEl());
-const invoke = (cmd) => (cmd === "engine_version" ? Promise.resolve("test") : Promise.resolve([]));
+const invokeLog = [];
+const invoke = (cmd, args) => {
+  invokeLog.push({ cmd, args });
+  return cmd === "engine_version" ? Promise.resolve("test") : Promise.resolve([]);
+};
 const localStorage = { getItem: () => null, setItem: noop, removeItem: noop };
 const MutationObserver = class {
   observe() {}
@@ -59,6 +63,7 @@ const sandbox = {
   MutationObserver,
   requestAnimationFrame: (cb) => setTimeout(cb, 0),
   console,
+  __invokeLog: invokeLog,
   setTimeout,
   clearTimeout,
 };
@@ -168,6 +173,33 @@ const driver = `
   failUnpack.gates_pass = false; failUnpack.output = null; failUnpack.verify.text_identity = false; failUnpack.verify.gates_pass = false;
   renderUnpackReport(failUnpack);
   globalThis.__unpackFailHtml = document.getElementById("unpack-results").innerHTML;
+  state.byFile = true;
+  state.byClass = false;
+  applyTargetMode();
+  document.getElementById("w-target").value = "C:/clients/MapleStory.exe";
+  globalThis.__fileLabel = document.getElementById("target-label").textContent;
+  globalThis.__fileModuleDisabled = document.getElementById("w-module").disabled;
+  globalThis.__filePickHidden = document.getElementById("w-target-pick").hidden;
+  globalThis.__fileWaitDisabled = document.getElementById("t-wait").disabled;
+  runScan();
+  const scanCall = __invokeLog.filter((c) => c.cmd === "attach_and_scan").pop();
+  globalThis.__fileScanReq = scanCall ? JSON.stringify(scanCall.args.req) : "";
+  document.getElementById("asm-input").value = "mov eax, 1";
+  runAsmScan();
+  globalThis.__asmCallsInFileMode = __invokeLog.filter((c) => c.cmd === "assembly_scan").length;
+  state.byFile = false;
+  applyTargetMode();
+  globalThis.__procLabel = document.getElementById("target-label").textContent;
+  globalThis.__procPickHidden = document.getElementById("w-target-pick").hidden;
+  sigSetMode("aob");
+  document.getElementById("sig-aob").value = ["# exported list", "#64BIT", "[globals]", "foo = 48 8B 0D ?? @kind=ptr ; note", "// aside", "48 8B 05"].join(String.fromCharCode(10));
+  globalThis.__patJobs = JSON.stringify(buildSigJobs());
+  unpackState.running = true;
+  unpackUpdateValidity();
+  globalThis.__stopWhileRunning = document.getElementById("unpack-stop").disabled;
+  unpackState.running = false;
+  unpackUpdateValidity();
+  globalThis.__stopWhenIdle = document.getElementById("unpack-stop").disabled;
 } catch (e) { globalThis.__renderError = String((e && e.stack) || e); }
 `;
 
@@ -310,6 +342,23 @@ check(up.includes("IAT directory set"), "unpack report must show the clean summa
 const upf = sandbox.__unpackFailHtml || "";
 check(upf.includes("Gates failed") && upf.includes("No binary written"), "a failed unpack must explain itself and not claim an output");
 check(upf.includes("FAIL"), "a failed gate must show a FAIL chip");
+
+// Scanning a client file: the request names the file locator, never waits, and the process-only
+// controls are switched off while it is selected; the assembly search refuses instead of attaching.
+const fileReq = JSON.parse(sandbox.__fileScanReq || "{}");
+check(fileReq.locator === "file", "a file scan must send the file locator");
+check(fileReq.target === "C:/clients/MapleStory.exe", "a file scan must send the picked path as the target");
+check(fileReq.wait === false, "a file scan must never wait for a process");
+check(sandbox.__fileLabel === "Client file", "file mode must relabel the target field");
+check(sandbox.__fileModuleDisabled === true && sandbox.__fileWaitDisabled === true, "file mode must disable the process-only controls");
+check(sandbox.__filePickHidden === false && sandbox.__procPickHidden === true, "the client picker must show only in file mode");
+check(sandbox.__procLabel === "Target process", "leaving file mode must restore the process label");
+check(sandbox.__asmCallsInFileMode === 0, "the assembly search must not run against a file target");
+
+const patJobs = JSON.parse(sandbox.__patJobs || "[]");
+check(patJobs.length === 2, `a pasted pattern file must skip comment, header and section lines (got ${patJobs.length} jobs)`);
+check(patJobs[0] && patJobs[0].sig === "foo = 48 8B 0D ?? @kind=ptr ; note", "a pattern line must reach the backend whole");
+check(sandbox.__stopWhileRunning === false && sandbox.__stopWhenIdle === true, "the unpack Stop button must be live only while a run is in progress");
 
 if (fails.length) {
   console.error("FRONTEND RENDER TEST FAILED:");
