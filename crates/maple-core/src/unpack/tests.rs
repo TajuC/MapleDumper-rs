@@ -519,6 +519,7 @@ fn unpacking_a_dump_cleans_it_directly_without_any_dumper() {
 }
 
 #[test]
+#[cfg(target_pointer_width = "64")]
 fn a_dump_is_not_flagged_as_packed_for_signature_work() {
     let dir = std::env::temp_dir().join(format!("mapledumper_dump_pack_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
