@@ -647,6 +647,7 @@ dependencies = [
  "maple-core",
  "serde_json",
  "unicorn-engine",
+ "unicorn-engine-sys",
 ]
 
 [[package]]

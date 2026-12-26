@@ -27,6 +27,9 @@ frida = { version = "0.17", features = ["auto-download"] }
 # Statically linking both and forcing the duplicates together splices the two GLib implementations
 # and corrupts Frida's heap.
 unicorn-engine = { version = "2.1", features = ["dynamic_linkage"] }
+# Not used by the code. Cargo runs a build script after those of the direct dependencies that link a
+# native library, and ours copies the unicorn.dll that this one builds.
+unicorn-engine-sys = { version = "2.1", default-features = false }
 iced-x86 = "1"
 serde_json = "1"
 maple-core = { path = "../maple-core" }
